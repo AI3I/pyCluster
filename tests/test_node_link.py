@@ -246,6 +246,28 @@ def test_accepted_inbound_connection_is_removed_on_eof() -> None:
     asyncio.run(run())
 
 
+class _TimedOutInboundConnection(_ClosedInboundConnection):
+    async def readline(self) -> str | None:
+        raise TimeoutError(110, "Connection timed out")
+
+
+def test_peer_connection_loss_logs_warning_without_traceback(caplog) -> None:
+    async def run() -> None:
+        engine = NodeLinkEngine()
+        await engine.accept_inbound("REMOTE-1", _TimedOutInboundConnection(), profile="dxspider")
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while asyncio.get_running_loop().time() < deadline and await engine.peer_names():
+            await asyncio.sleep(0.01)
+        assert await engine.peer_names() == []
+        await engine.stop()
+
+    with caplog.at_level("WARNING", logger="pycluster.node_link"):
+        asyncio.run(run())
+    records = [r for r in caplog.records if r.name == "pycluster.node_link"]
+    assert any(r.levelname == "WARNING" and "REMOTE-1 connection lost" in r.getMessage() for r in records)
+    assert not any(r.exc_info for r in records)
+
+
 def test_node_link_send_failure_drops_dead_peer() -> None:
     class _FailingConn:
         async def send_line(self, _line: str) -> None:

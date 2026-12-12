@@ -4,6 +4,11 @@ All notable changes to pyCluster should be recorded here.
 
 ## Unreleased
 
+## 1.0.27 - 2026-12-12
+
+- Apply the equation of time to the public map's sunrise and sunset estimates, which were off by up to about 16 minutes depending on the date.
+- Log dropped node-link peer connections (timeouts, unreachable hosts, resets) as a one-line warning instead of an error with a traceback; unexpected reader failures still log a full traceback.
+
 ## 1.0.26 - 2026-11-21
 
 - Correct the public map's greyline mask during the southern-sun season so the night shading follows the dark hemisphere.

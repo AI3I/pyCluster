@@ -414,6 +414,8 @@ class NodeLinkEngine:
                     self._frame_queue.put_nowait((peer.name, frame, typed))
                 except asyncio.QueueFull:
                     peer.dropped_frames += 1
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            LOG.warning("node-link peer %s connection lost: %s", peer.name, exc or type(exc).__name__)
         except Exception:
             LOG.exception("node-link peer reader failed: %s", peer.name)
         finally:

@@ -3909,8 +3909,13 @@ function calcSunriseSunset(lat, lon) {
   const D = (Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12) / 86400000) + 2440587.5 - 2451545.0;
   const g = ((357.529 + 0.98560028*D) % 360 + 360) % 360 * Math.PI/180;
   const λ = ((280.459 + 0.98564736*D + 1.915*Math.sin(g) + 0.020*Math.sin(2*g)) % 360 + 360) % 360 * Math.PI/180;
-  const dec = Math.asin(Math.sin(23.439*Math.PI/180)*Math.sin(λ));
-  const noonUTC = 12 - lon/15;
+  const ε = 23.439*Math.PI/180;
+  const dec = Math.asin(Math.sin(ε)*Math.sin(λ));
+  // Equation of time (minutes): mean solar longitude minus right ascension.
+  const L0 = ((280.459 + 0.98564736*D) % 360 + 360) % 360;
+  const RAdeg = ((Math.atan2(Math.cos(ε)*Math.sin(λ), Math.cos(λ)) * 180/Math.PI) + 360) % 360;
+  const eot = 4 * ((((L0 - RAdeg) % 360) + 540) % 360 - 180);
+  const noonUTC = 12 - lon/15 - eot/60;
   const cosH = (Math.cos(90.833*Math.PI/180) - Math.sin(lat*Math.PI/180)*Math.sin(dec)) / (Math.cos(lat*Math.PI/180)*Math.cos(dec));
   if (cosH < -1) return { rise:'Midnight Sun', set:'—' };
   if (cosH > 1)  return { rise:'Polar Night',  set:'—' };
