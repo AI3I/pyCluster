@@ -29,6 +29,7 @@ from .rbn import is_rbn_spot
 from .ctydat import is_loaded as cty_loaded, load_cty, lookup as cty_lookup
 from .wpxloc import is_loaded as wpx_loaded, load_wpxloc, lookup as wpx_lookup
 from .datafiles import describe_cty_file, describe_wpxloc_file, describe_keps_file
+from .direwolf import apply_kiss_params, direwolf_report, probe_kiss
 from .pathmeta import describe_session_path, describe_transport_dsn, normalize_recorded_path
 from .peer_profiles import normalize_profile
 from .public_web import _DEFAULT_ACTIVITY_RULES, _DEFAULT_COMMENT_TAGS, _DEFAULT_MODE_ORDER, _DEFAULT_MODE_RULES, _DEFAULT_RARE_ENTITIES
@@ -127,6 +128,7 @@ class WebAdminServer:
         event_log_fn=None,
         audit_rows_fn=None,
         rbn_status_fn=None,
+        rf_status_fn=None,
         rbn_reconfigure_fn=None,
         config_updated_fn=None,
         config_path: str | None = None,
@@ -157,6 +159,7 @@ class WebAdminServer:
         self.event_log_fn = event_log_fn
         self.audit_rows_fn = audit_rows_fn
         self.rbn_status_fn = rbn_status_fn
+        self.rf_status_fn = rf_status_fn
         self.recent_rbn_spots_fn = recent_rbn_spots_fn
         self.rbn_reconfigure_fn = rbn_reconfigure_fn
         self.config_updated_fn = config_updated_fn
@@ -354,6 +357,25 @@ class WebAdminServer:
             prefs.pop(key, None)
         data.update(prefs)
         return data
+
+    async def _rf_status_json(self) -> dict[str, object]:
+        rf = self.config.rf
+        station = self.rf_status_fn() if self.rf_status_fn else None
+        reach = await probe_kiss(rf.kiss_host, int(rf.kiss_port)) if rf.enabled else {"ok": False, "off": True}
+        call = (rf.node_call or self.config.node.node_call).upper()
+        report = direwolf_report(
+            kiss_cfg=rf, host=rf.kiss_host, port=int(rf.kiss_port), conf_path=rf.direwolf_conf,
+            node_call=call, reachable=reach, app_beacons=False, app_digipeats=False, app_igate=False,
+            app_name="pyCluster",
+        )
+        return {
+            "enabled": bool(rf.enabled),
+            "call": call,
+            "kiss": f"{rf.kiss_host}:{rf.kiss_port}",
+            "channel": int(rf.kiss_channel),
+            "station": station,
+            "direwolf": report,
+        }
 
     def _upgrade_status_json(self) -> dict[str, object]:
         self.upgrade_source_root = source_repo_root(self.repo_root)
@@ -2899,6 +2921,16 @@ html.light .health.flapping{background:rgba(185,87,50,.18);color:#6e341e}
 #pyNoticeFields .notice-sharing{grid-column:span 2}
 @media(max-width:760px){#pyNoticeFields{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:420px){#pyNoticeFields{grid-template-columns:minmax(0,1fr)}#pyNoticeFields .notice-sharing{grid-column:auto}}
+.rf-panel{ margin-top:18px; }
+.rf-panel h3{ margin:0 0 4px; }
+.rf-warn{ list-style:none; margin:10px 0; padding:0; display:grid; gap:6px; }
+.rf-warn li{ padding:6px 10px; border-radius:8px; border:1px solid var(--line); background:var(--panel-soft); }
+.rf-warn li.rf-bad{ border-color:var(--button-warn-border); }
+.rf-warn li.rf-ok{ border-color:var(--button-good-border); }
+.rf-grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin-top:10px; }
+.rf-conf{ display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:0; }
+.rf-conf dt{ color:var(--muted); }
+.rf-conf dd{ margin:0; overflow-wrap:anywhere; }
 </style>
 </head>
 <body>
@@ -3413,6 +3445,39 @@ html.light .health.flapping{background:rgba(185,87,50,.18);color:#6e341e}
               <tbody id="peerRows"><tr><td colspan="4">Loading peers...</td></tr></tbody>
             </table>
           </div>
+          <section class="rf-panel" id="rfPanel">
+            <div class="user-modal-head">
+              <div>
+                <h3>RF Links (Dire Wolf)</h3>
+                <div class="subtle">Node links over packet radio through a KISS TCP TNC. Outbound peers use a transport address such as rf://N0CALL-2 or rf://N0CALL-2?via=DIGI1; registered cluster nodes can also connect to this node's RF callsign.</div>
+              </div>
+              <div class="users-action-group">
+                <button class="info" id="rfRefresh" type="button" title="Re-read direwolf.conf and check the KISS port again.">Check Again</button>
+                <button class="good" id="rfApply" type="button" title="Send the configured TXDELAY, TXTAIL, PERSIST and SLOTTIME to Dire Wolf now. pyCluster also sends them every time it connects.">Apply Timing Now</button>
+              </div>
+            </div>
+            <ul class="rf-warn" id="rfWarnings"><li>Loading RF status...</li></ul>
+            <div class="rf-grid">
+              <div>
+                <dl class="rf-conf" id="rfStation"></dl>
+                <div class="tablewrap compact" style="margin-top:10px">
+                  <table>
+                    <thead><tr><th>RF Link</th><th>Direction</th><th>Path</th><th>State</th></tr></thead>
+                    <tbody id="rfLinks"><tr><td colspan="4">No RF links.</td></tr></tbody>
+                  </table>
+                </div>
+              </div>
+              <div>
+                <div class="tablewrap compact">
+                  <table>
+                    <thead><tr><th>Timing</th><th title="The value in direwolf.conf, or Dire Wolf's built-in default.">direwolf.conf</th><th title="What pyCluster sends to Dire Wolf each time it connects ([rf] section).">pyCluster Sends</th><th title="What the radio channel is using now.">In Use</th></tr></thead>
+                    <tbody id="rfTiming"></tbody>
+                  </table>
+                </div>
+                <dl class="rf-conf" id="rfConf" style="margin-top:10px"></dl>
+              </div>
+            </div>
+          </section>
         </div>
       </section>
 
@@ -3777,6 +3842,9 @@ function setView(view) {
   });
   if (window.location.hash !== '#' + target) {
     history.replaceState(null, '', '#' + target);
+  }
+  if (target === 'links' && typeof loadRfStatus === 'function') {
+    loadRfStatus();
   }
 }
 function setNodeGroup(group) {
@@ -6053,8 +6121,58 @@ byId('peerSave').onclick = async () => {
   say(r && r.ok ? 'Saved peer ' + peer + '.' : 'Saving peer failed.', !!(r && r.ok));
   await load();
 };
+async function loadRfStatus() {
+  if (!webTok) return;
+  const warn = byId('rfWarnings');
+  try {
+    const r = await j('/api/rf/status', {signal:AbortSignal.timeout(10000)});
+    const dw = r.direwolf || {};
+    const items = [];
+    if (!r.enabled) {
+      items.push(['note', 'RF links are off. Set [rf] enabled = true (with kiss_host, kiss_port and direwolf_conf) in the node configuration and restart pyCluster.']);
+    } else {
+      (dw.warnings || []).forEach((w) => items.push(['bad', w]));
+      (dw.notes || []).forEach((n) => items.push(['note', n]));
+      const st = r.station || {};
+      if (st.last_error && !st.connected) items.push(['bad', `KISS link: ${st.last_error}`]);
+      if (st.connected && !(dw.warnings || []).length) items.unshift(['ok', `Connected to Dire Wolf at ${r.kiss} as ${r.call}.`]);
+    }
+    warn.innerHTML = items.map(([c, t]) => `<li class="rf-${c}">${esc(t)}</li>`).join('');
+    const st = r.station || {};
+    const rows = [['RF callsign', r.call], ['KISS TNC', `${r.kiss} channel ${r.channel}`]];
+    if (r.enabled) rows.push(['Frames', `${st.frames_rx || 0} received, ${st.frames_tx || 0} sent`]);
+    byId('rfStation').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(String(v))}</dd>`).join('');
+    const links = st.links || [];
+    byId('rfLinks').innerHTML = links.length
+      ? links.map((l) => `<tr><td>${esc(l.call)}</td><td>${l.inbound ? 'Inbound' : 'Outbound'}</td><td>${esc((l.via || []).join(',') || 'Direct')}</td><td>${esc(l.state)}</td></tr>`).join('')
+      : '<tr><td colspan="4">No RF links.</td></tr>';
+    const fmt = (v, u) => (v === null || v === undefined) ? '-' : `${v}${u ? ' ' + u : ''}`;
+    byId('rfTiming').innerHTML = (dw.timing || []).map((t) =>
+      `<tr><th>${esc(t.name)}</th><td>${fmt(t.conf, t.unit)}${t.conf_is_default ? ' (default)' : ''}</td><td>${fmt(t.app, t.unit)}</td><td>${fmt(t.effective, t.unit)}</td></tr>`).join('');
+    const keys = ['MYCALL', 'MODEM', 'ADEVICE', 'PTT', 'KISSPORT', 'AGWPORT', 'IGSERVER'];
+    const conf = dw.conf || {};
+    const crow = keys.filter((k) => conf[k]).map((k) => [k, conf[k]]);
+    Object.entries(dw.conf_counts || {}).forEach(([k, n]) => crow.push([k, `${n} line${n === 1 ? '' : 's'}`]));
+    if (crow.length) crow.unshift(['File', dw.conf_path]);
+    else crow.push(['direwolf.conf', dw.conf_error || 'not read']);
+    byId('rfConf').innerHTML = crow.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(String(v))}</dd>`).join('');
+  } catch (err) {
+    warn.innerHTML = `<li class="rf-bad">${esc(errText(err))}</li>`;
+  }
+}
+byId('rfRefresh').onclick = () => loadRfStatus();
+byId('rfApply').onclick = async () => {
+  try {
+    const r = await j('/api/rf/apply', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    say(r.ok ? `Sent to Dire Wolf: ${r.sent}` : (r.error || 'Nothing sent.'), !!r.ok);
+    await loadRfStatus();
+  } catch (err) {
+    say(errText(err), false);
+  }
+};
 byId('peerRefresh').onclick = async () => {
   await loadPeerRows();
+  loadRfStatus();
   say('Peer table refreshed.');
 };
 byId('closePeerModal').onclick = closePeerModal;
@@ -6531,6 +6649,33 @@ if (restoreWebSession()) {
                     return
                 status = self.rbn_status_fn() if self.rbn_status_fn else {"enabled": bool(self.config.rbn.enabled), "state": "unavailable"}
                 await self._write_response(writer, 200, self._json(status))
+                return
+
+            if path == "/api/rf/status":
+                if not self._is_authorized(headers):
+                    await self._write_response(writer, 401, self._json({"error": "unauthorized"}))
+                    return
+                if method != "GET":
+                    await self._write_response(writer, 405, self._json({"error": "method not allowed"}))
+                    return
+                await self._write_response(writer, 200, self._json(await self._rf_status_json()))
+                return
+
+            if path == "/api/rf/apply":
+                if not self._is_authorized(headers):
+                    await self._write_response(writer, 401, self._json({"error": "unauthorized"}))
+                    return
+                if method != "POST":
+                    await self._write_response(writer, 405, self._json({"error": "method not allowed"}))
+                    return
+                rf = self.config.rf
+                if not rf.enabled:
+                    await self._write_response(writer, 200, self._json({"ok": False, "error": "RF links are off ([rf] enabled = false)."}))
+                    return
+                result = await apply_kiss_params(rf.kiss_host, int(rf.kiss_port), rf, int(rf.kiss_channel))
+                if result.get("ok"):
+                    self._audit("config", f"{self._authorized_call(headers)} sent KISS timing to the RF TNC")
+                await self._write_response(writer, 200, self._json(result))
                 return
 
             if path == "/api/address-blocks":

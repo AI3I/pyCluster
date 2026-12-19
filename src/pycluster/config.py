@@ -176,6 +176,28 @@ class PyProtocolConfig:
 
 
 @dataclass(slots=True)
+class RFConfig:
+    """Node links over packet radio through a KISS TCP TNC (Dire Wolf)."""
+    enabled: bool = False
+    kiss_host: str = "127.0.0.1"
+    kiss_port: int = 8001
+    kiss_channel: int = 0
+    # Callsign-SSID this node answers on RF (default: the node callsign).
+    node_call: str = ""
+    paclen: int = 128
+    maxframe: int = 4
+    # Seconds between our UA and the first data on an inbound connect (lets the UA go out alone).
+    connect_settle: float = 2.0
+    # KISS timing sent to the TNC on every connect (ms; PERSIST 0-255). 0 = leave the TNC's own.
+    txdelay_ms: int = 0
+    txtail_ms: int = 0
+    persist: int = 0
+    slottime_ms: int = 0
+    # Path to Dire Wolf's config, for the sysop view and conflict checks.
+    direwolf_conf: str = ""
+
+
+@dataclass(slots=True)
 class AppConfig:
     node: NodeConfig
     telnet: TelnetConfig
@@ -188,6 +210,7 @@ class AppConfig:
     rbn: RBNConfig = field(default_factory=RBNConfig)
     mfa: MFAConfig = field(default_factory=MFAConfig)
     py_protocol: PyProtocolConfig = field(default_factory=PyProtocolConfig)
+    rf: RFConfig = field(default_factory=RFConfig)
 
 
 def node_presentation_defaults(node: NodeConfig) -> dict[str, str]:
@@ -347,8 +370,9 @@ def load_config(path: str | Path) -> AppConfig:
     rbn = RBNConfig(**rbn_raw)
     mfa = MFAConfig(**_load_section(data, "mfa")) if "mfa" in data else MFAConfig()
     py_protocol = PyProtocolConfig(**_load_section(data, "py_protocol")) if "py_protocol" in data else PyProtocolConfig()
+    rf = RFConfig(**_load_section(data, "rf")) if "rf" in data else RFConfig()
 
-    return AppConfig(node=node, telnet=telnet, web=web, public_web=public_web, store=store, qrz=qrz, smtp=smtp, satellite=satellite, rbn=rbn, mfa=mfa, py_protocol=py_protocol)
+    return AppConfig(node=node, telnet=telnet, web=web, public_web=public_web, store=store, qrz=qrz, smtp=smtp, satellite=satellite, rbn=rbn, mfa=mfa, py_protocol=py_protocol, rf=rf)
 
 
 def _toml_value(value: object) -> str:

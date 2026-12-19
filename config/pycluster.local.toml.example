@@ -35,3 +35,13 @@
 
 [store]
 # sqlite_path = "./data/pycluster.db"
+
+[rf]
+# Node links over packet radio through Dire Wolf (KISS TCP). See docs/node-linking.md.
+# enabled = false
+# kiss_host = "127.0.0.1"
+# kiss_port = 8001
+# kiss_channel = 0
+# node_call = "N0CALL-2"
+# txdelay_ms = 0
+# direwolf_conf = "/etc/direwolf.conf"

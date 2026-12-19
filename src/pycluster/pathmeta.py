@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import ipaddress
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 _SOCKET_TUPLE_RE = re.compile(r"\('([^']+)',\s*([0-9]+)(?:,\s*[0-9]+,\s*[0-9]+)?\)")
 
@@ -85,6 +85,10 @@ def describe_transport_dsn(dsn: str) -> tuple[str, str]:
         return mapped, f"{kind} {endpoint}"
     if scheme in {"kiss", "kiss_serial"}:
         return "kiss_serial", str(u.path or "").strip()
+    if scheme == "rf":
+        dest = str(u.netloc or u.path.lstrip("/")).strip().upper()
+        via = ",".join(v.strip().upper() for v in parse_qs(u.query).get("via", [""])[0].split(",") if v.strip())
+        return "rf", f"{dest} via {via}" if via else dest
     if scheme in {"ax25", "ax25_socket"}:
         src = str(u.hostname or "").strip().upper()
         dst = str(u.path[1:] if u.path.startswith("/") else u.path or "").strip().upper()
