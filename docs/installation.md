@@ -598,84 +598,50 @@ Publish matching `A` and/or `AAAA` records for the proxy's client-facing address
 
 ## Local nginx Reverse Proxy Setup
 
-The supported reverse-proxy path is:
+`deploy/setup-nginx.sh` is shared by pyCluster, pyPBBS and pyAPRS: same
+options, same prompts, same URL layout. The full guide, with every option,
+examples, TLS modes and troubleshooting, is [web-and-nginx.md](web-and-nginx.md).
 
 ```bash
-sudo ./deploy/setup-nginx.sh
+sudo ./deploy/setup-nginx.sh --interactive
 ```
 
-You can also let `deploy/install.sh` call that for you interactively during first install.
-That script is intended to claim `80/443` for the pyCluster nginx deployment path on the host. If another non-nginx service is already bound there, it stops with a clear error instead of silently fighting the existing web stack.
+In short:
 
-Typical nginx setup choices:
+- every hostname serves the public pages at `/` (proxied to `127.0.0.1:8081`)
+  and the System Operator console at `/sysop/` (proxied to `127.0.0.1:8080`
+  with the prefix removed); `/sysop` and `/admin` redirect to `/sysop/`
+- `--sysop-host HOST` adds a hostname that opens straight to the console
+- `--tls-mode none | self-signed | letsencrypt` (`--email` for Let's Encrypt)
+- `--admin-allow CIDR` / `--admin-basic-auth FILE` optionally guard `/sysop/`
+- files: `/etc/nginx/conf.d/pycluster-public.conf` and `pycluster-sysop.conf`
+  (a comment-only placeholder without `--sysop-host`)
+- earlier hand-made sites named `pycluster`, `pycluster-public` or
+  `pycluster-sysop` in `sites-enabled` are replaced, with rollback: any
+  failure (`nginx -t`, restart, certbot) restores every file it touched
 
-- `--public-host cluster.example.net`
-- optional `--sysop-host sysop.example.net`
-- `--tls-mode none`
-- `--tls-mode self-signed`
-- `--tls-mode letsencrypt --email admin@example.net`
+Earlier versions of this script exposed the console only through
+`--sysop-host`; `/sysop/` on the public hostname is new, and matches how the
+suite's public nodes have been configured by hand.
 
-The helper validates all supplied hostnames before writing nginx syntax. It writes pyCluster-owned nginx `server` blocks under `/etc/nginx/conf.d` by default. It does not edit the distribution default site in place; it disables the packaged default listener and installs pyCluster reverse-proxy files instead. Existing default and pyCluster configuration files are backed up for the duration of setup and restored automatically if `nginx -t`, restart, or certificate provisioning fails.
+## Packages
 
-Expected files:
+Install and upgrade install only missing packages, and the same baseline as
+pyPBBS and pyAPRS: `python3 rsync git ca-certificates curl openssl sudo tar
+gzip iproute2 procps sqlite3` on Debian (`iproute procps-ng sqlite
+policycoreutils` on Fedora/RHEL), plus `chrony` when no time sync runs.
+Upgrades now install missing packages too; set `PYCLUSTER_PKG_AUTO_INSTALL=0`
+to manage packages yourself.
 
-- `/etc/nginx/conf.d/pycluster-public.conf`
-- `/etc/nginx/conf.d/pycluster-sysop.conf`
+Radio hosts (a sound card present, or `PYCLUSTER_WITH_RF=1`) also get
+`direwolf`, `alsa-utils`, `libhamlib-utils` and `python3-serial` for the RF
+interface ([rf-interface.md](rf-interface.md)); `PYCLUSTER_WITH_RF=0` skips
+them.
 
-The public site proxies to `127.0.0.1:8081`. When `--sysop-host` is provided, the sysop site proxies to `127.0.0.1:8080`. Without `--sysop-host`, `pycluster-sysop.conf` is still written as an inert placeholder so the expected file exists, but it does not expose the sysop UI. Those backend listeners stay local; nginx is the public entry point.
-
-Examples:
-
-```bash
-# Public web only, HTTP, useful for a private LAN or a lab node.
-sudo ./deploy/setup-nginx.sh \
-  --public-host pycluster.example.net \
-  --tls-mode none
-
-# Public web plus a separate sysop hostname, self-signed TLS.
-sudo ./deploy/setup-nginx.sh \
-  --public-host pycluster.example.net \
-  --sysop-host sysop-pycluster.example.net \
-  --tls-mode self-signed
-
-# Public web plus Let's Encrypt. The email is required by Certbot.
-sudo ./deploy/setup-nginx.sh \
-  --public-host pycluster.example.net \
-  --tls-mode letsencrypt \
-  --email admin@example.net
-```
-
-Generated nginx shape:
-
-```nginx
-server {
-    listen 80;
-    server_name pycluster.example.net;
-
-    location / {
-        proxy_pass http://127.0.0.1:8081;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade_public;
-    }
-}
-```
-
-If `--sysop-host` is provided, the same pattern is generated for the sysop listener with `proxy_pass http://127.0.0.1:8080;`. Without `--sysop-host`, only the public web UI is exposed through nginx and the sysop config file remains a comment-only placeholder.
-
-Common nginx and Let's Encrypt checks:
-
-- confirm DNS for every requested hostname already points at the pyCluster host before using `--tls-mode letsencrypt`
-- pass `--email you@example.net`; Certbot requires it and setup stops early when it is missing
-- make sure ports `80` and `443` are reachable from the public Internet for HTTP-01 certificate validation
-- run `sudo nginx -t` after manual edits
-- run `sudo ./deploy/doctor.sh` to confirm pyCluster services, local health endpoints, and fail2ban state
-
-If setup reports that ports `80` or `443` are already in use, identify the owner before retrying. pyCluster expects to own the host nginx path cleanly; do not overwrite a working site configuration unless you intentionally decided this host is dedicated to pyCluster.
+Console upgrades always run from the git checkout in `/usr/src/pyCluster`
+(`PYCLUSTER_SOURCE_ROOT`), even when `deploy/upgrade.sh` is run from a plain
+copy of the tree; earlier versions repointed the upgrade worker at whatever
+folder the script ran from.
 
 ## Optional Dependencies
 

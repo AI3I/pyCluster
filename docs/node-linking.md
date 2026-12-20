@@ -15,7 +15,6 @@ Examples:
 - `dxspider://host:port?login=LOCALNODE-1&client=PEERNODE-1`
 - `kiss:///dev/ttyUSB0?baud=9600`
 - `ax25://DESTCALL?source=MYCALL&via=DIGI1,DIGI2`
-- `rf://PEERCALL-2?via=DIGI1` (packet radio through Dire Wolf; see RF Links below)
 
 ### Cluster Family
 
@@ -107,41 +106,9 @@ When pyCluster sends PC18, its software field identifies `pyCluster <version>` r
 
 Steady-state DXSpider liveness uses PC51 ping requests and replies. pyCluster does not send periodic PC20 frames to DXSpider peers because DXSpider interprets PC20 as completion of startup configuration and retransmits PC19/PC22 configuration in response. Native pyCluster links continue to use their existing PC20 heartbeat.
 
-## RF Links (Dire Wolf)
-
-pyCluster can link to other nodes over packet radio, using AX.25 connected mode
-through a KISS TCP TNC such as Dire Wolf. Turn it on in the node configuration:
-
-```toml
-[rf]
-enabled = true
-kiss_host = "127.0.0.1"
-kiss_port = 8001          # Dire Wolf KISSPORT
-kiss_channel = 0
-node_call = "N0CALL-2"    # callsign-SSID this node answers on RF (default: the node call)
-paclen = 128
-maxframe = 4
-# Sent to Dire Wolf on every connect; 0 leaves Dire Wolf's own value.
-txdelay_ms = 300
-txtail_ms = 0
-persist = 0
-slottime_ms = 0
-direwolf_conf = "/etc/direwolf.conf"   # read-only, for the sysop console checks
-```
-
-- **Dial-out:** give the peer a transport address `rf://PEERCALL-2`, or
-  `rf://PEERCALL-2?via=DIGI1,DIGI2` through digipeaters. The cluster family works
-  as on TCP links.
-- **Accepted:** a station that connects to `node_call` is accepted only if its
-  callsign is a registered peer account with a cluster node family; the AX.25 source
-  address identifies it. Anyone else gets a short note to use Telnet and is
-  disconnected.
-- **Console:** Links shows an RF Links (Dire Wolf) panel. It has the KISS link state,
-  the live RF links, and the timing in direwolf.conf next to what pyCluster sends.
-  It also warns about problems such as a KISSPORT mismatch, a MYCALL that differs
-  from this node, or no PTT. **Apply Timing Now** sends the timing without a restart.
-- Dire Wolf accepts several KISS clients at once, so pyCluster can share a TNC
-  with pyPBBS or pyAPRS. Give each application its own SSID.
+Cluster node links over packet radio are not supported. They could not keep up with
+node-link traffic at 1200 baud. pyCluster's RF interface serves users instead; see
+[rf-interface.md](rf-interface.md).
 
 ## pyCluster Protocol Discovery
 

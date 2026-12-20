@@ -4,6 +4,16 @@ All notable changes to pyCluster should be recorded here.
 
 ## Unreleased
 
+## 1.0.28 - 2026-12-20
+
+- Rework RF into an RF interface for cluster users: AX.25 connects to the RF callsign through Dire Wolf (KISS TCP) become cluster sessions logged in by their AX.25 callsign, with no passwords over the air. RF sessions never get SysOp rights, registered node callsigns are refused, node links are not offered over RF, and RBN spots are not sent to RF users (`docs/rf-interface.md`).
+- Pace live spots to RF users station-wide: batches with minimum gaps, yielding to other channel traffic, and dropping spots that would arrive stale. Spot settings apply without dropping RF sessions.
+- Add an RF Interfaces view to the System Operator console with Dire Wolf and SA818 sub-tabs. The Dire Wolf tab compares direwolf.conf with what pyCluster sends and can apply KISS timing now; the RF form shows its defaults when first opened.
+- Add SA818 radio-module support for Kits4Hams SHARI micro nodes: read the radio, and program frequency, tones, squelch, bandwidth, volume and filters, saving to `/etc/sa818.conf` only when the module accepts every setting. The same `sa818` tool is installed as `/usr/local/bin/sa818`, with `sa818.service` re-sending the settings at boot as a non-root user (`docs/sa818.md`).
+- Rewrite `deploy/setup-nginx.sh` as the script shared with pyPBBS and pyAPRS: `/sysop/` on every hostname (proxied to the System Operator listener), the public pages at `/`, optional `--sysop-host`, TLS modes `none`, `self-signed` and `letsencrypt`, rollback on failure, and reuse of an existing Let's Encrypt account when `--email` is omitted (`docs/web-and-nginx.md`).
+- Install the package baseline shared with pyPBBS and pyAPRS on install and upgrade, installing only what is missing; upgrades now install missing packages too. Radio hosts (a sound card, or `PYCLUSTER_WITH_RF=1`) also get Dire Wolf, ALSA tools, Hamlib and pyserial.
+- Keep console upgrades pointed at the git checkout in `/usr/src/pyCluster` (`PYCLUSTER_SOURCE_ROOT`) when `deploy/upgrade.sh` runs from a plain copy of the tree.
+
 ## 1.0.27 - 2026-12-12
 
 - Apply the equation of time to the public map's sunrise and sunset estimates, which were off by up to about 16 minutes depending on the date.

@@ -3,12 +3,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=deploy/lib.sh
-PYCLUSTER_PKG_AUTO_INSTALL="${PYCLUSTER_PKG_AUTO_INSTALL:-0}"
+# Packages: only missing ones are installed (PYCLUSTER_PKG_AUTO_INSTALL=0 to skip).
 . "$SCRIPT_DIR/lib.sh"
 
 require_root
 ensure_base_packages
 ensure_time_sync_packages
+ensure_radio_packages
 ensure_supported_python
 refresh_source_tags_best_effort
 log "upgrading pyCluster in $PYCLUSTER_APP_DIR"
@@ -27,6 +28,7 @@ validate_or_refresh_strings_toml
 apply_py_protocol_defaults
 ensure_selinux_contexts
 install_or_refresh_service
+install_sa818_support
 ensure_fail2ban_packages
 install_or_refresh_fail2ban
 install_or_refresh_logrotate

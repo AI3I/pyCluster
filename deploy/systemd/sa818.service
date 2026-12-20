@@ -1,0 +1,18 @@
+[Unit]
+Description=Program the SA818 radio from /etc/sa818.conf
+After=dev-ttyUSB0.device
+Wants=dev-ttyUSB0.device
+Before=direwolf.service
+ConditionPathExists=/etc/sa818.conf
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 2
+ExecStart=/usr/local/bin/sa818 apply
+RemainAfterExit=yes
+# Needs only the serial port and to read /etc/sa818.conf: no root.
+DynamicUser=yes
+SupplementaryGroups=dialout
+
+[Install]
+WantedBy=multi-user.target

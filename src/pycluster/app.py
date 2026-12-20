@@ -34,7 +34,7 @@ from .pathmeta import describe_transport_dsn
 from .peer_profiles import normalize_profile
 from .protocol import Pc10Message, Pc11Message, Pc12Message, Pc18Message, Pc23Message, Pc24Message, Pc28Message, Pc29Message, Pc30Message, Pc31Message, Pc32Message, Pc33Message, Pc50Message, Pc51Message, Pc61Message, Pc73Message, Pc93Message, WirePcFrame, parse_wire_pc_frame, serialize_wire_protocol_frame
 from .py_protocol import PY_CAPABILITIES, PY_MAX_NEIGHBORS, PY_NEIGHBOR_FAMILIES, PY_CLOCK_TYPE, PY_DATASETS_TYPE, PY_ERROR_TYPE, PY_FRAME_CAPABILITIES, PY_HEALTH_TYPE, PY_HELLO_TYPE, PY_NEIGHBORS_TYPE, PY_NODEINFO_TYPE, PY_NOTICE_TYPE, PY_POLICY_TYPE, PY_PROBE_TYPE, PY_RBN_STATUS_TYPE, PY_REQUEST_TYPE, PY_SECURITY_ADVISORY_TYPE, PY_SESSION_FRAME_TYPE, PY_TOPOLOGY_DIGEST_TYPE, PY_TOPOLOGY_RECORDS_TYPE, PY_WITHDRAW_TYPE, PyClockMessage, PyDatasetsMessage, PyErrorMessage, PyHealthMessage, PyHelloMessage, PyNeighborRecord, PyNeighborsMessage, PyNodeInfoMessage, PyNoticeMessage, PyPolicyMessage, PyProbeMessage, PyRbnStatusMessage, PySecurityAdvisoryMessage, PySessionFrameMessage, PyTopologyDigestEntry, PyTopologyDigestMessage, PyTopologyRecord, PyTopologyRecordsMessage, PyTopologyRequestMessage, PyWithdrawMessage
-from .rf import RfStation, set_active_station
+from .rf import RfStation
 from .rbn import is_rbn_spot, parse_rbn_dx_line
 from .shdx import BAND_RANGES
 from .spot_filters import SpotFilterEntry, evaluate_spot_entries
@@ -203,6 +203,7 @@ class ClusterApp:
             audit_rows_fn=self.telnet.audit_rows,
             rbn_status_fn=self.rbn_feed_status,
             rf_status_fn=lambda: self.rf_station.status() if self.rf_station is not None else None,
+            rf_reconfigure_fn=self.reconfigure_rf,
             recent_rbn_spots_fn=self.recent_rbn_spots,
             rbn_reconfigure_fn=self.reconfigure_rbn_feed,
             config_updated_fn=self._apply_runtime_config,
@@ -810,32 +811,6 @@ class ClusterApp:
                     },
                 )
         conn = DxSpiderInboundConnection(peer_key, reader, writer, initial_lines=initial_lines)
-        return await self._finish_inbound_node_login(call, peer_name, peer_key, conn, profile, pycluster_identified)
-
-    async def accept_rf_node_login(self, call: str, conn: object) -> bool:
-        """An AX.25 connect to the node's RF call: a registered cluster node becomes a link.
-
-        The AX.25 source address identifies the caller (as DXSpider does on AX.25); calls
-        that are not registered as a cluster node are refused."""
-        peer_key = normalize_call(call) or call.upper()
-        family = str(await self.store.get_user_pref(peer_key, "node_family") or "").strip().lower()
-        if family not in CLUSTER_NODE_FAMILIES:
-            LOG.info("rf: refused connect from %s (not a registered cluster node)", peer_key)
-            return False
-        self._reset_py_peer_state(peer_key)
-        await self._begin_py_peer_session(peer_key)
-        profile = family if family in {"pycluster", "dxspider"} else "dxspider"
-        return await self._finish_inbound_node_login(call, call, peer_key, conn, profile, False)
-
-    async def _finish_inbound_node_login(
-        self,
-        call: str,
-        peer_name: str,
-        peer_key: str,
-        conn: object,
-        profile: str,
-        pycluster_identified: bool,
-    ) -> bool:
         if pycluster_identified:
             profile = "pycluster"
         if profile == "pycluster":
@@ -858,6 +833,21 @@ class ClusterApp:
         LOG.info("accepted inbound node login call=%s peer=%s key=%s", call, peer_name, peer_key)
         return True
 
+    async def reconfigure_rf(self, restart: bool = True) -> None:
+        """(Re)start the RF interface from config.rf: used at startup and after a console save.
+
+        A restart drops any RF user sessions. restart=False hands the new settings to the
+        running interface (spot pacing only)."""
+        if not restart and self.rf_station is not None:
+            self.rf_station.update_config(self.config.rf)
+            return
+        if self.rf_station is not None:
+            await self.rf_station.stop()
+            self.rf_station = None
+        if self.config.rf.enabled:
+            self.rf_station = RfStation(self.config.rf, self.config.node.node_call, on_session=self.telnet.handle_rf_client)
+            self.rf_station.start()
+
     async def start(self, *, with_public_web: bool = True) -> None:
         self._node_ingest_stop.clear()
         if self._rbn_web_socket is None:
@@ -876,10 +866,7 @@ class ClusterApp:
         self._node_ingest_task = asyncio.create_task(self._node_ingest_loop(), name="node-link-ingest")
         self._peer_reconnect_task = asyncio.create_task(self._peer_reconnect_loop(), name="node-link-reconnect")
         self._peer_heartbeat_task = asyncio.create_task(self._peer_heartbeat_loop(), name="node-link-heartbeat")
-        if self.config.rf.enabled and self.rf_station is None:
-            self.rf_station = RfStation(self.config.rf, self.config.node.node_call, on_inbound=self.accept_rf_node_login)
-            set_active_station(self.rf_station)
-            self.rf_station.start()
+        await self.reconfigure_rf()
         self._start_rbn_feed_tasks()
 
     async def stop(self) -> None:
@@ -934,7 +921,6 @@ class ClusterApp:
         await self.node_link.stop()
         if self.rf_station is not None:
             await self.rf_station.stop()
-            set_active_station(None)
             self.rf_station = None
         await self.store.close()
 

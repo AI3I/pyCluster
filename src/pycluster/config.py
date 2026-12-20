@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import ipaddress
 import json
+import re
 import os
 from pathlib import Path
 import tempfile
@@ -177,7 +178,9 @@ class PyProtocolConfig:
 
 @dataclass(slots=True)
 class RFConfig:
-    """Node links over packet radio through a KISS TCP TNC (Dire Wolf)."""
+    """RF interface: cluster users on packet radio through a KISS TCP TNC (Dire Wolf).
+
+    Every field is editable in the System Operator console (Links, RF Interface)."""
     enabled: bool = False
     kiss_host: str = "127.0.0.1"
     kiss_port: int = 8001
@@ -195,6 +198,80 @@ class RFConfig:
     slottime_ms: int = 0
     # Path to Dire Wolf's config, for the sysop view and conflict checks.
     direwolf_conf: str = ""
+    # Spot pacing (on by default): live spots to RF users go out in rationed bursts so they
+    # never monopolise the channel. Off = "broadcast": every spot is sent as it arrives.
+    spot_pacing: bool = True
+    # Send a burst when this many spots are waiting for any user ...
+    spot_batch_size: int = 8
+    # ... or once the oldest waiting spot is this many seconds old.
+    spot_max_wait: int = 90
+    # Quiet time between spot batches.
+    spot_min_gap: int = 60
+    # Spots waiting longer than this are dropped instead of sent late (also in broadcast mode).
+    spot_max_age: int = 300
+    # Hold batches while the channel has carried other traffic within spot_yield_seconds
+    # (commands first); the held spots then go out in one batch up to twice the normal size.
+    spot_yield: bool = True
+    spot_yield_seconds: int = 20
+
+
+_AX25_CALL_RE = re.compile(r"[A-Z0-9]{1,6}(?:-(?:1[0-5]|[0-9]))?")
+
+RF_INT_LIMITS: dict[str, tuple[int, int]] = {
+    "kiss_port": (1, 65535),
+    "kiss_channel": (0, 15),
+    "paclen": (32, 256),
+    "maxframe": (1, 7),
+    "txdelay_ms": (0, 2550),
+    "txtail_ms": (0, 2550),
+    "persist": (0, 255),
+    "slottime_ms": (0, 2550),
+    # Floors keep paced spots from being tuned into broadcast by accident; use the
+    # spot_pacing switch to broadcast on purpose.
+    "spot_batch_size": (2, 50),
+    "spot_max_wait": (15, 600),
+    "spot_min_gap": (15, 600),
+    "spot_max_age": (60, 3600),
+    "spot_yield_seconds": (5, 300),
+}
+
+
+def apply_rf_settings(rf: RFConfig, payload: dict) -> None:
+    """Validate console input and apply it to rf; raises ValueError naming the field."""
+    for key in ("enabled", "spot_pacing", "spot_yield"):
+        if key in payload:
+            raw = payload[key]
+            setattr(rf, key, raw if isinstance(raw, bool) else str(raw).strip().lower() in {"1", "on", "yes", "true"})
+    for key, (low, high) in RF_INT_LIMITS.items():
+        if key not in payload:
+            continue
+        try:
+            value = int(str(payload[key]).strip() or 0)
+        except ValueError as exc:
+            raise ValueError(f"{key} must be a whole number") from exc
+        if not low <= value <= high:
+            raise ValueError(f"{key} must be between {low} and {high}")
+        setattr(rf, key, value)
+    if "connect_settle" in payload:
+        try:
+            settle = float(str(payload["connect_settle"]).strip() or 0)
+        except ValueError as exc:
+            raise ValueError("connect_settle must be a number of seconds") from exc
+        if not 0 <= settle <= 10:
+            raise ValueError("connect_settle must be between 0 and 10 seconds")
+        rf.connect_settle = settle
+    if "kiss_host" in payload:
+        host = str(payload["kiss_host"]).strip()
+        if not host or any(ch.isspace() for ch in host):
+            raise ValueError("kiss_host must be a host name or address")
+        rf.kiss_host = host
+    if "node_call" in payload:
+        call = str(payload["node_call"]).strip().upper()
+        if call and not _AX25_CALL_RE.fullmatch(call):
+            raise ValueError("node_call must be an AX.25 callsign (up to 6 letters/digits) with an optional -SSID 0-15")
+        rf.node_call = call
+    if "direwolf_conf" in payload:
+        rf.direwolf_conf = str(payload["direwolf_conf"]).strip()
 
 
 @dataclass(slots=True)
@@ -404,9 +481,10 @@ def dump_config(config: AppConfig) -> str:
         "rbn": asdict(config.rbn),
         "mfa": asdict(config.mfa),
         "py_protocol": asdict(config.py_protocol),
+        "rf": asdict(config.rf),
     }
     lines: list[str] = []
-    for section in ("node", "telnet", "web", "public_web", "store", "qrz", "smtp", "satellite", "rbn", "mfa", "py_protocol"):
+    for section in ("node", "telnet", "web", "public_web", "store", "qrz", "smtp", "satellite", "rbn", "mfa", "py_protocol", "rf"):
         lines.append(f"[{section}]")
         for key, value in data[section].items():
             lines.append(f"{key} = {_toml_value(value)}")

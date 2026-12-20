@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 require_root
 ensure_base_packages
 ensure_time_sync_packages
+ensure_radio_packages
 ensure_supported_python
 refresh_source_tags_best_effort
 log "installing pyCluster into $PYCLUSTER_APP_DIR"
@@ -25,6 +26,7 @@ install_optional_config_if_missing "config/strings.toml" "strings.toml"
 install_optional_config_if_missing "config/pycluster.local.toml.example" "pycluster.local.toml.example"
 apply_py_protocol_defaults
 install_or_refresh_service
+install_sa818_support
 ensure_fail2ban_packages
 install_or_refresh_fail2ban
 install_or_refresh_logrotate

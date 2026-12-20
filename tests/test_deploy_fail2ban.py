@@ -104,9 +104,13 @@ def test_setup_nginx_disables_distribution_default_site() -> None:
 
     assert 'rm -f "$NGINX_CONFIG_DIR/default.conf"' in setup
     assert "rm -f /etc/nginx/sites-enabled/default" in setup
-    assert "proxy_pass http://127.0.0.1:${upstream_port};" in setup
+    assert "proxy_pass http://127.0.0.1:${port};" in setup
+    assert 'PUBLIC_PORT="${PUBLIC_PORT:-8081}"' in setup
+    assert 'SYSOP_PORT="${SYSOP_PORT:-8080}"' in setup
+    assert "rewrite ^/sysop/(.*)$ /$1 break;" in setup
+    assert "location = /sysop { return 302 /sysop/; }" in setup
     assert "write_sysop_placeholder_config" in setup
-    assert 'local conf="$NGINX_CONFIG_DIR/pycluster-sysop.conf"' in setup
+    assert '"$NGINX_CONFIG_DIR/$APP_SLUG-sysop.conf"' in setup
     assert "--nginx-server-root /etc/nginx" in setup
 
 

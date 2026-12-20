@@ -148,6 +148,8 @@ class Session:
     async_line_open: bool = False
     prompt_line_open: bool = False
     suppress_async_spots: bool = False
+    # Logged in over packet radio: identity is the unverified AX.25 callsign.
+    rf: bool = False
 
 
 @dataclass(slots=True)
@@ -566,6 +568,11 @@ class TelnetClusterServer:
         return max(0, min(n, 100))
 
     async def _privilege_level_for(self, call: str) -> int:
+        # An AX.25 callsign is trivially spoofed: while a call has an RF session open it
+        # gets plain user rights, whatever its account says.
+        target = call.upper()
+        if any(s.rf and s.call.upper() == target for s in self._sessions.values()):
+            return 0
         row = await self.store.get_user_registry(call)
         p = ""
         if row:
@@ -1645,6 +1652,8 @@ class TelnetClusterServer:
             if not await self._spot_passes_filters(s.call, spot.freq_khz, spot.dx_call, spot.spotter, spot.info):
                 continue
             if is_rbn:
+                if s.rf:
+                    continue      # skimmer floods would swamp a 1200-baud channel; RF users can still query
                 self._queue_rbn_live_spot(sid, s, spot)
                 delivered += 1
                 continue
@@ -1667,6 +1676,11 @@ class TelnetClusterServer:
                     spotter=display_call(spot.spotter),
                     suffix=await self._dx_line_suffix_for_call(s.call, spot.dx_call),
                 )
+            queue_spot = getattr(s.writer, "queue_spot", None)
+            if queue_spot is not None:
+                queue_spot(f"{line}\r\n")   # RF interface: paced, sent in rationed batches
+                delivered += 1
+                continue
             prefix = "\r\n" if s.prompt_line_open or not s.async_line_open else ""
             await self._write(s.writer, f"{prefix}{line}\r\n")
             s.async_line_open = True
@@ -11415,7 +11429,19 @@ class TelnetClusterServer:
             "get/keps": self._cmd_get_keps,
         }
 
-    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def handle_rf_client(self, call: str, reader: asyncio.StreamReader, writer: Any) -> None:
+        """A user session over packet radio (RF interface). The AX.25 source call is the
+        login: no password, email or one-time-code prompts go over the air."""
+        await self._handle_client(reader, writer, rf_call=call)
+
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        rf_call: str | None = None,
+    ) -> None:
+        rf = rf_call is not None
+        channel = "rf" if rf else "telnet"
         peer = writer.get_extra_info("peername")
         if isinstance(peer, tuple) and peer and await self.store.address_blocked(str(peer[0])):
             self._log_auth_failure("telnet", peer, "", "blocked_ip")
@@ -11441,8 +11467,11 @@ class TelnetClusterServer:
             handoff = False
 
             try:
-                await self._write(writer, self._string("login.prompt", "login: "))
-                raw_call = await self._readline(reader, writer)
+                if rf:
+                    raw_call = rf_call
+                else:
+                    await self._write(writer, self._string("login.prompt", "login: "))
+                    raw_call = await self._readline(reader, writer)
                 if raw_call is None:
                     writer.close()
                     await writer.wait_closed()
@@ -11498,11 +11527,28 @@ class TelnetClusterServer:
                     await writer.wait_closed()
                     return
                 node_family = await self._node_family_for_login(call)
+                if rf and node_family:
+                    self._log_auth_failure(channel, peer, call, "rf_node_link_not_supported")
+                    await self._write(writer, self._string(
+                        "login.rf_node_not_supported",
+                        "Cluster node links are not supported over RF. Link by Internet instead.") + "\r\n")
+                    writer.close()
+                    await writer.wait_closed()
+                    return
                 expected_password = await self.store.get_user_pref(call, "password")
                 password_set = expected_password is not None and str(expected_password).strip() != ""
                 password_just_set = False
                 reg = await self.store.get_user_registry(call)
                 if not node_family and self.config.node.registration_required:
+                    if reg is None and rf:
+                        self._log_auth_failure(channel, peer, call, "registration_request_required")
+                        await self._write(writer, self._render_string(
+                            "login.rf_registration_required",
+                            "{call} is not registered on this cluster. Register by Telnet or on the web, then connect again.",
+                            call=call) + "\r\n")
+                        writer.close()
+                        await writer.wait_closed()
+                        return
                     if reg is None:
                         self._log_auth_failure("telnet", peer, call, "registration_request_required")
                         await self._prompt_registration_request_before_login(call, reader, writer)
@@ -11542,7 +11588,7 @@ class TelnetClusterServer:
                     self.config.node.registration_required
                     or await self._node_flag("require_password")
                     or password_set
-                ) and not node_family
+                ) and not node_family and not rf
                 if require_password and not password_set and not node_family:
                     ok = await self._prompt_new_password(call, reader, writer)
                     if not ok:
@@ -11582,7 +11628,7 @@ class TelnetClusterServer:
                         if not is_password_hash(str(expected_password)):
                             await self.store.set_user_pref(call, "password", await hash_password_async(supplied_password), int(datetime.now(timezone.utc).timestamp()))
                         await self._clear_telnet_password_failures(call)
-                if self.config.node.verified_email_required_for_telnet and not node_family:
+                if self.config.node.verified_email_required_for_telnet and not node_family and not rf:
                     if not self.config.node.registration_required and not await self._ensure_login_email(call, reader, writer):
                         self._log_auth_failure("telnet", peer, call, "valid_email_required")
                         writer.close()
@@ -11593,7 +11639,7 @@ class TelnetClusterServer:
                         writer.close()
                         await writer.wait_closed()
                         return
-                if not await self._prompt_email_otp(
+                if not rf and not await self._prompt_email_otp(
                     call,
                     reader,
                     writer,
@@ -11622,11 +11668,11 @@ class TelnetClusterServer:
                 await self.store.record_login(
                     call,
                     login_epoch,
-                    describe_session_path(
+                    (f"rf {writer.get_extra_info('path_hint') or ''}".strip() if rf else describe_session_path(
                         "telnet",
                         peer,
                         writer.get_extra_info("sockname") if hasattr(writer, "get_extra_info") else None,
-                    ),
+                    )),
                 )
                 if node_family:
                     bridged = await self._bridge_node_login(call, reader, writer)
@@ -11634,7 +11680,7 @@ class TelnetClusterServer:
                         handoff = True
                         return
 
-                self._sessions[session_id] = Session(call=call, writer=writer, connected_at=datetime.now(timezone.utc))
+                self._sessions[session_id] = Session(call=call, writer=writer, connected_at=datetime.now(timezone.utc), rf=rf)
                 await self._apply_prefs_to_session(self._sessions[session_id])
                 await self._load_filters_for_call(call)
                 self._users.add(call)

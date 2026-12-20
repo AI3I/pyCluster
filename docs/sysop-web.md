@@ -43,6 +43,7 @@ The console is organized into these main views:
 - `Node Settings`
 - `Users`
 - `Peers and Links`
+- `RF Interfaces` (Dire Wolf RF interface and SA818 radio module; see `rf-interface.md` and `sa818.md`)
 - `Protocol Health`
 - `Topology`
 - `Operator Tools`

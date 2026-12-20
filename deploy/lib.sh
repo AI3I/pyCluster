@@ -18,6 +18,7 @@ PYCLUSTER_REGISTRATION_REMINDERS_TIMER_NAME="${PYCLUSTER_REGISTRATION_REMINDERS_
 PYCLUSTER_UPGRADE_SERVICE_NAME="${PYCLUSTER_UPGRADE_SERVICE_NAME:-pycluster-upgrade.service}"
 PYCLUSTER_UPGRADE_PATH_NAME="${PYCLUSTER_UPGRADE_PATH_NAME:-pycluster-upgrade.path}"
 PYCLUSTER_UPGRADE_SOURCE_CHECK="${PYCLUSTER_UPGRADE_SOURCE_CHECK:-/usr/local/libexec/pycluster-check-upgrade-source}"
+PYCLUSTER_SOURCE_ROOT="${PYCLUSTER_SOURCE_ROOT:-/usr/src/pyCluster}"
 PYCLUSTER_SYSTEMD_DIR="${PYCLUSTER_SYSTEMD_DIR:-/etc/systemd/system}"
 PYCLUSTER_CONFIG_SRC="${PYCLUSTER_CONFIG_SRC:-config/pycluster.toml}"
 PYCLUSTER_CONFIG_DEST="${PYCLUSTER_CONFIG_DEST:-$PYCLUSTER_APP_DIR/config/pycluster.toml}"
@@ -40,6 +41,18 @@ repo_root() {
     src="$(readlink "$src")"
   done
   cd "$(dirname "$src")/.." && pwd
+}
+
+# The git checkout console upgrades run from. A plain copy (no .git) used for
+# a manual upgrade must not repoint the upgrade worker away from the checkout.
+upgrade_source_root() {
+  local root
+  root="$(repo_root)"
+  if [ -d "$root/.git" ]; then
+    printf '%s' "$root"
+  else
+    printf '%s' "$PYCLUSTER_SOURCE_ROOT"
+  fi
 }
 
 refresh_source_tags_best_effort() {
@@ -176,53 +189,41 @@ disable_temp_swap() {
   fi
 }
 
-install_packages() {
-  [ "$PYCLUSTER_PKG_AUTO_INSTALL" = "1" ] || return 0
-  [ "$#" -gt 0 ] || return 0
-  local mgr
-  mgr="$(pkg_manager)" || die "no supported package manager found"
-  case "$mgr" in
-    apt)
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get update
-      apt-get install -y "$@"
-      ;;
-    dnf)
-      maybe_enable_temp_swap
-      if ! dnf install -y --setopt=install_weak_deps=False "$@"; then
-        disable_temp_swap
-        return 1
-      fi
-      disable_temp_swap
-      ;;
-    yum)
-      maybe_enable_temp_swap
-      if ! yum install -y "$@"; then
-        disable_temp_swap
-        return 1
-      fi
-      disable_temp_swap
-      ;;
-  esac
-}
 
-ensure_base_packages() {
-  local mgr
-  mgr="$(pkg_manager)" || die "no supported package manager found"
-  case "$mgr" in
-    apt)
-      install_packages rsync python3 ca-certificates curl git
-      ;;
-    dnf|yum)
-      install_packages rsync python3 ca-certificates curl git policycoreutils
-      ;;
-  esac
-}
 
 # Accurate UTC is a protocol requirement here, not general hygiene. Spot
 # timestamps travel to every linked node in PC11/PC61 frames and are summarized
 # to peers in PY09, so a skewed clock corrupts duplicate suppression on this
 # node and feeds bad timestamps to everyone downstream of it.
+# SA818 radio modules (SHARI boards): installs this release's sa818 tool as
+# /usr/local/bin/sa818 and sa818.service (re-sends /etc/sa818.conf at boot),
+# and lets pyCluster's group edit /etc/sa818.conf so the SysOp console's SA818
+# page can save settings without root. Radio hosts only; hosts without an
+# /etc/sa818.conf get the tool but the boot unit stays off.
+install_sa818_support() {
+  radio_host || return 0
+  local root src unit
+  root="$(repo_root)"
+  src="$root/src/pycluster/sa818.py"
+  unit="$root/deploy/systemd/sa818.service"
+  [ -f "$src" ] || return 0
+  if [ -f /usr/local/bin/sa818 ] && ! cmp -s "$src" /usr/local/bin/sa818 \
+     && [ ! -e /usr/local/bin/sa818.bkp ] && ! grep -q "Shared by pyCluster, pyPBBS and pyAPRS" /usr/local/bin/sa818; then
+    cp -p /usr/local/bin/sa818 /usr/local/bin/sa818.bkp
+    log "kept the previous sa818 tool as /usr/local/bin/sa818.bkp"
+  fi
+  install -m 0755 -o root -g root "$src" /usr/local/bin/sa818
+  if [ -f "$unit" ] && ! cmp -s "$unit" /etc/systemd/system/sa818.service; then
+    install -m 0644 -o root -g root "$unit" /etc/systemd/system/sa818.service
+    systemctl daemon-reload
+  fi
+  if [ -f /etc/sa818.conf ]; then
+    chgrp "$PYCLUSTER_GROUP" /etc/sa818.conf 2>/dev/null || true
+    chmod 0664 /etc/sa818.conf
+    systemctl enable sa818.service >/dev/null 2>&1 || true
+  fi
+}
+
 time_sync_provider() {
   local unit
   for unit in chronyd.service chrony.service systemd-timesyncd.service ntpd.service ntpsec.service openntpd.service; do
@@ -406,7 +407,8 @@ write_deployment_state() {
     printf 'action = "%s"\n' "$(toml_string "$action")"
     printf 'completed_utc = "%s"\n' "$(date -u --iso-8601=seconds)"
     printf 'version = "%s"\n' "$(toml_string "${version:-unknown}")"
-    printf 'source_root = "%s"\n' "$(toml_string "$root")"
+    printf 'source_root = "%s"\n' "$(toml_string "$(upgrade_source_root)")"
+    printf 'deployed_from = "%s"\n' "$(toml_string "$root")"
     printf 'source_commit = "%s"\n' "$(toml_string "$commit")"
     printf 'source_dirty = %s\n' "$dirty"
   } >"$tmp"
@@ -560,7 +562,7 @@ PY
 install_or_refresh_service() {
   local root escaped_root escaped_app escaped_python unit target
   root="$(repo_root)"
-  escaped_root="$(printf '%s' "$root" | sed 's/[\\&|]/\\&/g')"
+  escaped_root="$(upgrade_source_root | sed 's/[\\&|]/\\&/g')"
   escaped_app="$(printf '%s' "$PYCLUSTER_APP_DIR" | sed 's/[\\&|]/\\&/g')"
   escaped_python="$(printf '%s' "$PYCLUSTER_PYTHON_LINK" | sed 's/[\\&|]/\\&/g')"
   install -d -o root -g root -m 0755 "$(dirname "$PYCLUSTER_UPGRADE_SOURCE_CHECK")"
@@ -992,4 +994,88 @@ show_sysop_bootstrap_note() {
     done
     printf '\n'
   fi
+}
+
+# ---------------------------------------------------------------------------
+# Packages (shared by pyCluster, pyPBBS and pyAPRS: keep these in step).
+# Installs only what is missing, so install.sh and upgrade.sh both use it.
+# Set PYCLUSTER_PKG_AUTO_INSTALL=0 to manage packages yourself.
+# ---------------------------------------------------------------------------
+PYCLUSTER_WITH_RF="${PYCLUSTER_WITH_RF:-auto}"
+
+package_installed() {
+  case "$(pkg_manager)" in
+    apt) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed" ;;
+    dnf|yum) rpm -q "$1" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+install_packages() {
+  [ "$PYCLUSTER_PKG_AUTO_INSTALL" = "1" ] || return 0
+  [ "$#" -gt 0 ] || return 0
+  local mgr pkg rc=0
+  local -a missing=()
+  mgr="$(pkg_manager)" || die "no supported package manager found"
+  for pkg in "$@"; do
+    package_installed "$pkg" || missing+=("$pkg")
+  done
+  [ "${#missing[@]}" -gt 0 ] || return 0
+  log "installing packages: ${missing[*]}"
+  case "$mgr" in
+    apt)
+      export DEBIAN_FRONTEND=noninteractive
+      if [ -z "${PYCLUSTER_APT_UPDATED:-}" ]; then
+        apt-get update -qq || warn "apt-get update failed; trying the existing package lists"
+        PYCLUSTER_APT_UPDATED=1
+      fi
+      apt-get install -y -qq "${missing[@]}" || rc=$?
+      ;;
+    dnf)
+      maybe_enable_temp_swap
+      dnf install -y --setopt=install_weak_deps=False "${missing[@]}" || rc=$?
+      disable_temp_swap
+      ;;
+    yum)
+      maybe_enable_temp_swap
+      yum install -y "${missing[@]}" || rc=$?
+      disable_temp_swap
+      ;;
+  esac
+  return "$rc"
+}
+
+install_optional_packages() {
+  local pkg
+  for pkg in "$@"; do
+    install_packages "$pkg" || log "optional package not installed: $pkg"
+  done
+}
+
+# The same baseline on every host of the suite.
+ensure_base_packages() {
+  case "$(pkg_manager)" in
+    apt) install_packages rsync python3 ca-certificates curl git sudo tar gzip openssl iproute2 procps sqlite3 ;;
+    dnf|yum) install_packages rsync python3 ca-certificates curl git sudo tar gzip openssl iproute procps-ng sqlite policycoreutils ;;
+    *) die "no supported package manager found" ;;
+  esac
+}
+
+# Radio hosts (a sound card present, or PYCLUSTER_WITH_RF=1): Dire Wolf, ALSA
+# tools for levels, Hamlib's rigctl (SHARI PTT) and pyserial (SA818).
+# Servers without audio (the ai3i.net VMs) skip this; PYCLUSTER_WITH_RF=0 forces it off.
+radio_host() {
+  case "$PYCLUSTER_WITH_RF" in
+    1|yes|true) return 0 ;;
+    0|no|false) return 1 ;;
+  esac
+  ls /proc/asound/card[0-9]* >/dev/null 2>&1
+}
+
+ensure_radio_packages() {
+  radio_host || return 0
+  case "$(pkg_manager)" in
+    apt) install_optional_packages direwolf alsa-utils libhamlib-utils python3-serial ;;
+    dnf|yum) install_optional_packages direwolf alsa-utils hamlib python3-pyserial ;;
+  esac
 }

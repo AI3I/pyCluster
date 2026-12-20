@@ -39,6 +39,10 @@ def test_only_the_upgrade_unit_runs_without_a_user() -> None:
         unit = path.read_text(encoding="utf-8")
         if path.name == "pycluster-upgrade.service":
             continue
+        if path.name == "sa818.service":
+            # Shared with pyPBBS/pyAPRS: a throwaway user that can reach the serial port.
+            assert "DynamicUser=yes" in unit and "SupplementaryGroups=dialout" in unit
+            continue
         assert "User=pycluster" in unit, path.name
 
 

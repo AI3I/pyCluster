@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import asdict, replace
+
 import asyncio
 from datetime import datetime, timezone
 import ipaddress
@@ -16,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .access_policy import ACCESS_CAPABILITIES, ACCESS_CHANNELS, CLUSTER_NODE_FAMILIES, default_access_allowed
 from .auth import hash_password, hash_password_async, is_password_hash, verify_password_async
-from .config import AppConfig, RBNFeedConfig, node_presentation_defaults, parse_telnet_ports, save_config
+from .config import AppConfig, RBNFeedConfig, apply_rf_settings, node_presentation_defaults, parse_telnet_ports, save_config
 from .auth_logging import AUTHFAIL_LOG_PATH, log_auth_failure
 from .geomag import canonicalize_wwv_text
 from .httputil import RequestBodyTooLarge, read_body, request_content_length, with_head_deadline
@@ -129,6 +131,7 @@ class WebAdminServer:
         audit_rows_fn=None,
         rbn_status_fn=None,
         rf_status_fn=None,
+        rf_reconfigure_fn=None,
         rbn_reconfigure_fn=None,
         config_updated_fn=None,
         config_path: str | None = None,
@@ -160,6 +163,7 @@ class WebAdminServer:
         self.audit_rows_fn = audit_rows_fn
         self.rbn_status_fn = rbn_status_fn
         self.rf_status_fn = rf_status_fn
+        self.rf_reconfigure_fn = rf_reconfigure_fn
         self.recent_rbn_spots_fn = recent_rbn_spots_fn
         self.rbn_reconfigure_fn = rbn_reconfigure_fn
         self.config_updated_fn = config_updated_fn
@@ -370,6 +374,7 @@ class WebAdminServer:
         )
         return {
             "enabled": bool(rf.enabled),
+            "config": asdict(rf),
             "call": call,
             "kiss": f"{rf.kiss_host}:{rf.kiss_port}",
             "channel": int(rf.kiss_channel),
@@ -1911,6 +1916,10 @@ html.light .panel{ box-shadow:0 10px 24px rgba(17,24,39,.06); }
   grid-template-columns:repeat(4,minmax(118px,1fr));
 }
 .form-grid.one{grid-template-columns:1fr}
+/* RF Interfaces: short values (ports, timings, squelch) in narrow columns, like pyPBBS. */
+#rf .form-grid{ grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:10px 14px; }
+#rf .form-grid input[type=number]{ max-width:9rem; }
+#rf .form-grid select{ max-width:16rem; }
 .field.span2,.field.wide{grid-column:1 / -1}
 .field{
   display:grid;
@@ -2922,7 +2931,23 @@ html.light .health.flapping{background:rgba(185,87,50,.18);color:#6e341e}
 @media(max-width:760px){#pyNoticeFields{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:420px){#pyNoticeFields{grid-template-columns:minmax(0,1fr)}#pyNoticeFields .notice-sharing{grid-column:auto}}
 .rf-panel{ margin-top:18px; }
+.rf-group{ display:none; }
+.rf-group.active{ display:block; }
+#rf .rf-group > .rf-panel{ margin-top:14px; }
+.sa818-boxes{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+.sa818-boxes .sa818-radio{ grid-column:1 / -1; }
+@media (max-width:760px){ .sa818-boxes{ grid-template-columns:1fr; } }
+/* Two fields per row inside each box, as in pyPBBS and pyAPRS. */
+.sa818-box{ border:1px solid var(--line); border-radius:10px; padding:12px 14px; background:var(--panel-soft); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 14px; align-content:start; }
+.sa818-box h4, .sa818-box .actions, .sa818-box .rf-conf, .sa818-box .sa818-log{ grid-column:1 / -1; }
+.sa818-box h4{ margin:0; }
+.sa818-box .actions{ display:flex; flex-wrap:wrap; gap:8px; }
+.sa818-log{ margin:10px 0 0; padding:10px; border-radius:8px; border:1px solid var(--line); background:var(--panel-soft); font-size:13px; white-space:pre-wrap; }
 .rf-panel h3{ margin:0 0 4px; }
+.rf-panel .user-modal-head{ align-items:flex-start; }
+.rf-panel .user-modal-head > div:first-child{ flex:1 1 auto; min-width:0; }
+.rf-panel .user-modal-head .users-action-group{ flex:0 0 auto; }
+.rf-panel .user-modal-head .users-action-group button{ white-space:nowrap; }
 .rf-warn{ list-style:none; margin:10px 0; padding:0; display:grid; gap:6px; }
 .rf-warn li{ padding:6px 10px; border-radius:8px; border:1px solid var(--line); background:var(--panel-soft); }
 .rf-warn li.rf-bad{ border-color:var(--button-warn-border); }
@@ -2959,6 +2984,7 @@ html.light .health.flapping{background:rgba(185,87,50,.18);color:#6e341e}
             <a href="#node" data-view="node" class="active"><strong>Node Settings</strong><span>Branding</span></a>
             <a href="#users" data-view="users"><strong>Users</strong><span>Registry</span></a>
             <a href="#links" data-view="links"><strong>Peers and Links</strong><span>Connectivity</span></a>
+            <a href="#rf" data-view="rf"><strong>RF Interfaces</strong><span>Dire Wolf / SA818</span></a>
             <a href="#protocol" data-view="protocol"><strong>Protocol Health</strong><span>State</span></a>
             <a href="#topology" data-view="topology"><strong>Topology</strong><span>Known Nodes</span></a>
             <a href="#publish" data-view="publish"><strong>Operator Tools</strong><span>Posting</span></a>
@@ -3445,11 +3471,27 @@ html.light .health.flapping{background:rgba(185,87,50,.18);color:#6e341e}
               <tbody id="peerRows"><tr><td colspan="4">Loading peers...</td></tr></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <section class="panel view-section" id="rf">
+        <header>
+          <div>
+            <h2>RF Interfaces</h2>
+            <div class="subtle">Cluster users on packet radio through Dire Wolf, and the SA818 radio module on Kits4Hams SHARI micro nodes.</div>
+          </div>
+        </header>
+        <div class="body">
+          <div class="node-tabs" role="tablist" aria-label="RF Interfaces groups">
+            <button class="node-tab active" type="button" data-rf-group="direwolf">Dire Wolf</button>
+            <button class="node-tab hidden" type="button" data-rf-group="sa818" id="rfTabSa818" title="Shown on hosts with an SA818 radio module.">SA818</button>
+          </div>
+          <div class="rf-group active" id="rf-group-direwolf">
           <section class="rf-panel" id="rfPanel">
             <div class="user-modal-head">
               <div>
-                <h3>RF Links (Dire Wolf)</h3>
-                <div class="subtle">Node links over packet radio through a KISS TCP TNC. Outbound peers use a transport address such as rf://N0CALL-2 or rf://N0CALL-2?via=DIGI1; registered cluster nodes can also connect to this node's RF callsign.</div>
+                <h3>RF Interface (Dire Wolf)</h3>
+                <div class="subtle">Cluster users on packet radio, through Dire Wolf (KISS TCP). Stations connect to the RF callsign and are logged in by their AX.25 callsign: no passwords go over the air, and RF sessions never get SysOp rights. Cluster node links are not offered over RF.</div>
               </div>
               <div class="users-action-group">
                 <button class="info" id="rfRefresh" type="button" title="Re-read direwolf.conf and check the KISS port again.">Check Again</button>
@@ -3457,13 +3499,53 @@ html.light .health.flapping{background:rgba(185,87,50,.18);color:#6e341e}
               </div>
             </div>
             <ul class="rf-warn" id="rfWarnings"><li>Loading RF status...</li></ul>
+            <form id="rfForm" class="form-grid" autocomplete="off">
+              <div class="field wide">
+                <label for="rfEnabled" title="Offer the cluster to users on packet radio through Dire Wolf.">RF Interface</label>
+                <div class="checkrow attention" title="When on, pyCluster connects to Dire Wolf's KISS TCP port and answers AX.25 connects to the RF callsign with a cluster user session.">
+                  <input id="rfEnabled" type="checkbox">
+                  <label for="rfEnabled">Offer the cluster to users on packet radio through Dire Wolf</label>
+                </div>
+              </div>
+              <div class="field"><label for="rfCall" title="Callsign-SSID this node answers on RF. Blank uses the node callsign. Give each application on the same Dire Wolf its own SSID.">RF Callsign</label><input id="rfCall" placeholder="Node callsign" title="AX.25 callsign with optional -SSID 0-15, for example N0CALL-2. Blank uses the node callsign."></div>
+              <div class="field"><label for="rfHost" title="Host where Dire Wolf's KISS TCP port listens.">KISS Host</label><input id="rfHost" placeholder="127.0.0.1" title="Usually 127.0.0.1 when Dire Wolf runs on this machine."></div>
+              <div class="field"><label for="rfPort" title="Dire Wolf's KISSPORT.">KISS Port</label><input id="rfPort" type="number" min="1" max="65535" title="Must match KISSPORT in direwolf.conf (Dire Wolf's default is 8001)."></div>
+              <div class="field"><label for="rfChannel" title="Dire Wolf radio channel for the RF interface.">KISS Channel</label><input id="rfChannel" type="number" min="0" max="15" title="0 for a single-radio Dire Wolf; matches CHANNEL in direwolf.conf for multi-radio setups."></div>
+              <div class="field"><label for="rfPaclen" title="Largest data field per AX.25 frame, in bytes.">PACLEN</label><input id="rfPaclen" type="number" min="32" max="256" title="128 suits 1200 baud; larger frames are more likely to be lost on a noisy channel."></div>
+              <div class="field"><label for="rfMaxframe" title="Frames sent before waiting for an acknowledgement.">MAXFRAME</label><input id="rfMaxframe" type="number" min="1" max="7" title="1-7. Lower is more reliable on busy or marginal channels; 4 is a good start."></div>
+              <div class="field"><label for="rfTxdelay" title="Key-up delay before data, in ms. 0 leaves Dire Wolf's own TXDELAY.">TXDELAY (ms)</label><input id="rfTxdelay" type="number" min="0" max="2550" step="10" title="Time from PTT to data. SA818/SHARI radios usually need 300 ms or more. 0 = use direwolf.conf."></div>
+              <div class="field"><label for="rfTxtail" title="Carrier held after data, in ms. 0 leaves Dire Wolf's own TXTAIL.">TXTAIL (ms)</label><input id="rfTxtail" type="number" min="0" max="2550" step="10" title="0 = use direwolf.conf."></div>
+              <div class="field"><label for="rfPersist" title="CSMA persistence, 0-255. 0 leaves Dire Wolf's own PERSIST.">PERSIST</label><input id="rfPersist" type="number" min="0" max="255" title="Chance of transmitting when the channel clears is (PERSIST+1)/256. 0 = use direwolf.conf (default 63)."></div>
+              <div class="field"><label for="rfSlottime" title="CSMA slot time, in ms. 0 leaves Dire Wolf's own SLOTTIME.">SLOTTIME (ms)</label><input id="rfSlottime" type="number" min="0" max="2550" step="10" title="0 = use direwolf.conf (default 100 ms)."></div>
+              <div class="field wide">
+                <label for="rfSpotPacing" title="Ration live spots to RF users so they never monopolise the channel.">Spot Pacing</label>
+                <div class="checkrow attention" title="On: spots go out in batches with quiet gaps, yield to other traffic and drop when stale. Off (broadcast): every spot is transmitted the moment it arrives; only the stale-spot limit still applies. Leave on unless the channel is dedicated to this link.">
+                  <input id="rfSpotPacing" type="checkbox">
+                  <label for="rfSpotPacing">Pace live spots to RF users (recommended)</label>
+                </div>
+                <div class="checkrow" title="Hold spot batches while other stations are using the channel, then catch up with one larger batch.">
+                  <input id="rfSpotYieldOn" type="checkbox">
+                  <label for="rfSpotYieldOn">Yield to other traffic on the channel</label>
+                </div>
+              </div>
+              <div class="field"><label for="rfSpotBatch" title="Live spots to RF users go out in groups: as soon as this many are waiting for any user.">Spot Batch Size</label><input id="rfSpotBatch" type="number" min="2" max="50" title="2-50. One batch is one write, so AX.25 packs several spots per frame and up to MAXFRAME frames per key-up. Applies without dropping links."></div>
+              <div class="field"><label for="rfSpotWait" title="A smaller group goes out once its oldest spot has waited this long.">Longest Spot Wait (s)</label><input id="rfSpotWait" type="number" min="15" max="600" title="The most a spot waits for its batch to fill before it is sent anyway. Applies without dropping links."></div>
+              <div class="field"><label for="rfSpotGap" title="Quiet time between spot batches, so spots never monopolise the channel.">Gap Between Batches (s)</label><input id="rfSpotGap" type="number" min="15" max="600" title="At most one spot batch per this many seconds; the channel stays free for other stations in between. Keep it no longer than the longest wait. Applies without dropping links."></div>
+              <div class="field"><label for="rfSpotAge" title="Spots waiting longer than this are dropped instead of sent late.">Drop Spots Older Than (s)</label><input id="rfSpotAge" type="number" min="60" max="3600" title="When spots arrive faster than the gaps allow, old ones are dropped rather than queued for later: a backlog would tie up the channel long after a pileup ends. Applies without dropping links."></div>
+              <div class="field"><label for="rfSpotYield" title="Hold spot batches while other stations are using the channel.">Yield to Traffic (s)</label><input id="rfSpotYield" type="number" min="5" max="300" title="5-300. Spots wait until the channel has been free of other traffic (data, connects, disconnects from any station) for this many seconds, then catch up with a batch up to twice the normal size. Applies without dropping links."></div>
+              <div class="field wide"><label for="rfConfPath" title="Path to Dire Wolf's config file, read for the checks above. pyCluster never writes it.">direwolf.conf Path</label><input id="rfConfPath" placeholder="/etc/direwolf.conf" title="pyCluster reads this file to compare settings and warn about conflicts. It never changes it."></div>
+              <div class="field wide">
+                <div class="subtle">Saving restarts the RF interface (connected RF users are dropped), unless only the spot settings changed. Paced spot settings have minimums (batch 2, waits and gaps 15 s, yield 5 s, age 60 s); turn pacing off to broadcast instead.</div>
+                <div class="actions"><button class="good" id="rfSave" type="submit" title="Save RF settings; restarts the RF interface unless only spot settings changed.">Save RF Settings</button></div>
+              </div>
+            </form>
             <div class="rf-grid">
               <div>
                 <dl class="rf-conf" id="rfStation"></dl>
                 <div class="tablewrap compact" style="margin-top:10px">
                   <table>
-                    <thead><tr><th>RF Link</th><th>Direction</th><th>Path</th><th>State</th></tr></thead>
-                    <tbody id="rfLinks"><tr><td colspan="4">No RF links.</td></tr></tbody>
+                    <thead><tr><th>RF User</th><th>Path</th><th>State</th><th title="Live spots waiting for the next paced burst to this user.">Spots Waiting</th></tr></thead>
+                    <tbody id="rfLinks"><tr><td colspan="4">No RF users connected.</td></tr></tbody>
                   </table>
                 </div>
               </div>
@@ -3478,6 +3560,46 @@ html.light .health.flapping{background:rgba(185,87,50,.18);color:#6e341e}
               </div>
             </div>
           </section>
+          </div>
+          <div class="rf-group" id="rf-group-sa818">
+          <section class="rf-panel" id="sa818Panel">
+            <div class="user-modal-head">
+              <div>
+                <h3>SA818 Radio Module</h3>
+                <div class="subtle">For SA818 radio modules (NiceRF SA818/SA818S, or the compatible Dorji DRA818), as on Kits4Hams SHARI boards: 1 W modules meant for micro nodes and testing, not a full-power station. Settings go to the radio over its serial port and are saved in <code id="sa818Conf">/etc/sa818.conf</code>, which <code>sa818.service</code> re-sends at boot. Seldom needed after setup. The SA818 tab appears only on hosts with a radio module.</div>
+              </div>
+            </div>
+            <ul class="rf-warn" id="sa818Warnings"></ul>
+            <form id="sa818Form" autocomplete="off">
+              <div class="sa818-boxes">
+                <div class="sa818-box"><h4>Channel</h4>
+                  <div class="field"><label for="sa818Rx">Receive (MHz)</label><input id="sa818Rx" type="number" step="0.0001" min="134" max="480" title="134-174 MHz (SA818-V) or 400-480 MHz (SA818-U)."></div>
+                  <div class="field"><label for="sa818Tx">Transmit (MHz)</label><input id="sa818Tx" type="number" step="0.0001" min="134" max="480" title="Same as receive for simplex; different for a repeater split."></div>
+                  <div class="field"><label for="sa818TxTone">Transmit Tone</label><select id="sa818TxTone" title="CTCSS or DCS sent with the transmission. Packet normally uses none."></select></div>
+                  <div class="field"><label for="sa818RxTone">Receive Tone</label><select id="sa818RxTone" title="Only open the squelch for signals carrying this tone. Packet normally uses none."></select></div>
+                  <div class="field"><label for="sa818Squelch">Squelch (0-8)</label><input id="sa818Squelch" type="number" min="0" max="8" title="0 is open (Dire Wolf does its own carrier detect). 1 is the usual setting for packet."></div>
+                  <div class="field"><label for="sa818Bw">Bandwidth</label><select id="sa818Bw"><option value="wide">Wide (25 kHz)</option><option value="narrow">Narrow (12.5 kHz)</option></select></div>
+                </div>
+                <div class="sa818-box"><h4>Audio</h4>
+                  <div class="field"><label for="sa818Volume">Volume (1-8)</label><select id="sa818Volume" title="Receive audio level from the module."><option value="">Leave Unchanged</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></div>
+                  <div class="field"><label for="sa818Emphasis">Pre/De-emphasis</label><select id="sa818Emphasis"><option value="">Leave Unchanged</option><option value="on">On</option><option value="off">Off (Flat)</option></select></div>
+                  <div class="field"><label for="sa818Highpass">High-pass Filter</label><select id="sa818Highpass"><option value="">Leave Unchanged</option><option value="on">On</option><option value="off">Off</option></select></div>
+                  <div class="field"><label for="sa818Lowpass">Low-pass Filter</label><select id="sa818Lowpass"><option value="">Leave Unchanged</option><option value="on">On</option><option value="off">Off</option></select></div>
+                  <div class="field"><label for="sa818Port">Serial Port</label><input id="sa818Port" placeholder="/dev/ttyUSB0" title="The module's serial port (a CH340 USB serial adapter on Kits4Hams SHARI boards)."></div>
+                </div>
+                <div class="sa818-box sa818-radio"><h4>Radio</h4>
+                  <dl class="rf-conf" id="sa818Radio"><dt>Radio</dt><dd>Not read yet.</dd></dl>
+                  <div class="actions">
+                    <button class="good" id="sa818Program" type="submit" title="Send these settings to the radio. They are saved only if the radio accepts every one.">Program Radio</button>
+                    <button class="info" id="sa818Query" type="button" title="Ask the radio whether it answers, its firmware version, and the signal level now.">Read Radio</button>
+                    <button class="info" id="sa818Reload" type="button" title="Put the saved settings back in the form.">Reload Saved</button>
+                  </div>
+                  <pre class="sa818-log hidden" id="sa818Log"></pre>
+                </div>
+              </div>
+            </form>
+          </section>
+          </div>
         </div>
       </section>
 
@@ -3843,8 +3965,9 @@ function setView(view) {
   if (window.location.hash !== '#' + target) {
     history.replaceState(null, '', '#' + target);
   }
-  if (target === 'links' && typeof loadRfStatus === 'function') {
+  if (target === 'rf' && typeof loadRfStatus === 'function') {
     loadRfStatus();
+    loadSa818();
   }
 }
 function setNodeGroup(group) {
@@ -3852,10 +3975,17 @@ function setNodeGroup(group) {
   document.querySelectorAll('.node-group').forEach((el) => {
     el.classList.toggle('active', el.id === `node-group-${target}`);
   });
-  document.querySelectorAll('.node-tab').forEach((el) => {
+  document.querySelectorAll('.node-tab[data-node-group]').forEach((el) => {
     el.classList.toggle('active', el.dataset.nodeGroup === target);
   });
   byId('nodeSettingsSaveActions').classList.toggle('hidden', target === 'pyprotocol' || target === 'maintenance');
+}
+// RF Interfaces sub-tabs: Dire Wolf, and SA818 on hosts with a radio module.
+function setRfGroup(group) {
+  let target = String(group || 'direwolf').toLowerCase();
+  if (target === 'sa818' && byId('rfTabSa818').classList.contains('hidden')) target = 'direwolf';
+  document.querySelectorAll('.rf-group').forEach((el) => el.classList.toggle('active', el.id === `rf-group-${target}`));
+  document.querySelectorAll('.node-tab[data-rf-group]').forEach((el) => el.classList.toggle('active', el.dataset.rfGroup === target));
 }
 function setTelemetryPanel(panel) {
   const target = String(panel || 'overview').toLowerCase();
@@ -5400,6 +5530,8 @@ function loadTaxonomyEditor(data) {
 }
 async function load() {
   sayLoading('Loading dashboard data...');
+  loadRfStatus();   // RF Interfaces view; a form being edited is left alone
+  if (!sa818Loaded) loadSa818();   // SA818 panel (RF Interfaces), radio hosts only
   const peer = encodeURIComponent(byId('peer').value.trim());
   const lim = parseInt(byId('phlim').value.trim(), 10) || 20;
   protocolHistoryLimit = Math.max(1, Math.min(200, lim));
@@ -5622,8 +5754,11 @@ document.querySelectorAll('.sidebar-nav a').forEach((el) => {
     setView(el.dataset.view || 'node');
   });
 });
-document.querySelectorAll('.node-tab').forEach((el) => {
+document.querySelectorAll('.node-tab[data-node-group]').forEach((el) => {
   el.addEventListener('click', () => setNodeGroup(el.dataset.nodeGroup || 'general'));
+});
+document.querySelectorAll('.node-tab[data-rf-group]').forEach((el) => {
+  el.addEventListener('click', () => setRfGroup(el.dataset.rfGroup));
 });
 document.querySelectorAll('.subtab[data-user-browser]').forEach((el) => {
   el.addEventListener('click', async () => {
@@ -6127,9 +6262,14 @@ async function loadRfStatus() {
   try {
     const r = await j('/api/rf/status', {signal:AbortSignal.timeout(10000)});
     const dw = r.direwolf || {};
+    fillRfForm(r.config);
+    byId('rfCall').placeholder = r.call ? `${r.call} (node callsign)` : 'Node callsign';
     const items = [];
+    if (r.config && r.config.enabled && !r.config.spot_pacing) {
+      items.push(['bad', 'Spot pacing is off (broadcast): every live spot goes to every RF user as it arrives, which can tie up the channel for other stations.']);
+    }
     if (!r.enabled) {
-      items.push(['note', 'RF links are off. Set [rf] enabled = true (with kiss_host, kiss_port and direwolf_conf) in the node configuration and restart pyCluster.']);
+      items.push(['note', 'The RF interface is off. Turn it on below and save.']);
     } else {
       (dw.warnings || []).forEach((w) => items.push(['bad', w]));
       (dw.notes || []).forEach((n) => items.push(['note', n]));
@@ -6140,12 +6280,16 @@ async function loadRfStatus() {
     warn.innerHTML = items.map(([c, t]) => `<li class="rf-${c}">${esc(t)}</li>`).join('');
     const st = r.station || {};
     const rows = [['RF callsign', r.call], ['KISS TNC', `${r.kiss} channel ${r.channel}`]];
-    if (r.enabled) rows.push(['Frames', `${st.frames_rx || 0} received, ${st.frames_tx || 0} sent`]);
+    if (r.enabled) {
+      rows.push(['Frames', `${st.frames_rx || 0} received, ${st.frames_tx || 0} sent`]);
+      rows.push(['Spots to RF users', `${st.spots_sent || 0} in ${st.spot_batches_sent || 0} batch${st.spot_batches_sent === 1 ? '' : 'es'}, ${st.spots_dropped || 0} dropped as stale`]);
+      rows.push(['Channel', st.spots_yielding ? `busy, spots held (last traffic ${st.channel_idle_seconds}s ago)` : (st.channel_idle_seconds === null ? 'no traffic heard yet' : `quiet for ${st.channel_idle_seconds}s`)]);
+    }
     byId('rfStation').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(String(v))}</dd>`).join('');
-    const links = st.links || [];
-    byId('rfLinks').innerHTML = links.length
-      ? links.map((l) => `<tr><td>${esc(l.call)}</td><td>${l.inbound ? 'Inbound' : 'Outbound'}</td><td>${esc((l.via || []).join(',') || 'Direct')}</td><td>${esc(l.state)}</td></tr>`).join('')
-      : '<tr><td colspan="4">No RF links.</td></tr>';
+    const users = st.sessions || [];
+    byId('rfLinks').innerHTML = users.length
+      ? users.map((l) => `<tr><td>${esc(l.call)}</td><td>${esc((l.via || []).join(',') || 'Direct')}</td><td>${esc(l.state)}</td><td>${l.pending_spots || 0}</td></tr>`).join('')
+      : '<tr><td colspan="4">No RF users connected.</td></tr>';
     const fmt = (v, u) => (v === null || v === undefined) ? '-' : `${v}${u ? ' ' + u : ''}`;
     byId('rfTiming').innerHTML = (dw.timing || []).map((t) =>
       `<tr><th>${esc(t.name)}</th><td>${fmt(t.conf, t.unit)}${t.conf_is_default ? ' (default)' : ''}</td><td>${fmt(t.app, t.unit)}</td><td>${fmt(t.effective, t.unit)}</td></tr>`).join('');
@@ -6160,6 +6304,143 @@ async function loadRfStatus() {
     warn.innerHTML = `<li class="rf-bad">${esc(errText(err))}</li>`;
   }
 }
+let rfFormDirty = false;
+function syncRfSpotFields() {
+  const pacing = byId('rfSpotPacing').checked;
+  ['rfSpotYieldOn', 'rfSpotBatch', 'rfSpotWait', 'rfSpotGap'].forEach((id) => { byId(id).disabled = !pacing; });
+  byId('rfSpotYield').disabled = !pacing || !byId('rfSpotYieldOn').checked;
+}
+function fillRfForm(c) {
+  if (!c || rfFormDirty) return;
+  byId('rfEnabled').checked = !!c.enabled;
+  byId('rfCall').value = c.node_call || '';
+  byId('rfHost').value = c.kiss_host || '';
+  byId('rfPort').value = c.kiss_port;
+  byId('rfChannel').value = c.kiss_channel;
+  byId('rfPaclen').value = c.paclen;
+  byId('rfMaxframe').value = c.maxframe;
+  byId('rfTxdelay').value = c.txdelay_ms;
+  byId('rfTxtail').value = c.txtail_ms;
+  byId('rfPersist').value = c.persist;
+  byId('rfSlottime').value = c.slottime_ms;
+  byId('rfConfPath').value = c.direwolf_conf || '';
+  byId('rfSpotPacing').checked = !!c.spot_pacing;
+  byId('rfSpotYieldOn').checked = !!c.spot_yield;
+  syncRfSpotFields();
+  byId('rfSpotBatch').value = c.spot_batch_size;
+  byId('rfSpotWait').value = c.spot_max_wait;
+  byId('rfSpotGap').value = c.spot_min_gap;
+  byId('rfSpotAge').value = c.spot_max_age;
+  byId('rfSpotYield').value = c.spot_yield_seconds;
+}
+byId('rfForm').addEventListener('input', () => { rfFormDirty = true; });
+byId('rfSpotPacing').addEventListener('change', syncRfSpotFields);
+byId('rfSpotYieldOn').addEventListener('change', syncRfSpotFields);
+byId('rfForm').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const payload = {
+    enabled: byId('rfEnabled').checked,
+    node_call: byId('rfCall').value.trim().toUpperCase(),
+    kiss_host: byId('rfHost').value.trim(),
+    kiss_port: byId('rfPort').value,
+    kiss_channel: byId('rfChannel').value,
+    paclen: byId('rfPaclen').value,
+    maxframe: byId('rfMaxframe').value,
+    txdelay_ms: byId('rfTxdelay').value,
+    txtail_ms: byId('rfTxtail').value,
+    persist: byId('rfPersist').value,
+    slottime_ms: byId('rfSlottime').value,
+    direwolf_conf: byId('rfConfPath').value.trim(),
+    spot_pacing: byId('rfSpotPacing').checked,
+    spot_yield: byId('rfSpotYieldOn').checked,
+    spot_batch_size: byId('rfSpotBatch').value,
+    spot_max_wait: byId('rfSpotWait').value,
+    spot_min_gap: byId('rfSpotGap').value,
+    spot_max_age: byId('rfSpotAge').value,
+    spot_yield_seconds: byId('rfSpotYield').value,
+  };
+  try {
+    const r = await j('/api/rf/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    rfFormDirty = false;
+    say(r.restarted ? 'RF settings saved; RF interface restarted.' : 'RF settings saved.');
+    setTimeout(loadRfStatus, 1500);
+    fillRfForm(r.config);
+  } catch (err) {
+    say(errText(err), false);
+  }
+};
+const SA818_FIELDS = {RX:'sa818Rx', TX:'sa818Tx', TX_TONE:'sa818TxTone', RX_TONE:'sa818RxTone',
+  SQUELCH:'sa818Squelch', BW:'sa818Bw', VOLUME:'sa818Volume', EMPHASIS:'sa818Emphasis',
+  HIGHPASS:'sa818Highpass', LOWPASS:'sa818Lowpass', PORT:'sa818Port'};
+let sa818Loaded = false;
+function sa818Fill(c) {
+  Object.entries(SA818_FIELDS).forEach(([k, id]) => {
+    const el = byId(id);
+    let v = c[k] || '';
+    if ((k === 'RX' || k === 'TX') && v) v = String(Number(v));
+    if (el.tagName === 'SELECT' && v && ![...el.options].some(o => o.value === v)) el.append(new Option(v, v));
+    el.value = v;
+  });
+}
+function sa818Log(rows) {
+  const pre = byId('sa818Log');
+  pre.textContent = (rows || []).map(r => `${r.command} -> ${r.reply || '(no reply)'}${r.ok ? '' : '   <-- refused'}`).join('\\n');
+  pre.classList.toggle('hidden', !pre.textContent);
+}
+async function loadSa818() {
+  try {
+    const r = await j('/api/sa818', {signal:AbortSignal.timeout(10000)});
+    sa818Loaded = true;
+    // Only hosts with a radio module (a saved config or the serial port) get the SA818 tab.
+    byId('rfTabSa818').classList.toggle('hidden', !(r.conf_exists || r.port_present));
+    if (!(r.conf_exists || r.port_present)) setRfGroup('direwolf');
+    if (byId('sa818TxTone').options.length === 0) {
+      for (const id of ['sa818TxTone', 'sa818RxTone']) {
+        const sel = byId(id);
+        sel.append(new Option('None', 'none'));
+        const ct = document.createElement('optgroup'); ct.label = 'CTCSS (Hz)';
+        r.ctcss.forEach(t => ct.append(new Option(t, t)));
+        const dcs = document.createElement('optgroup'); dcs.label = 'DCS';
+        r.dcs.forEach(d => { dcs.append(new Option(`${d}N`, `${d}N`)); dcs.append(new Option(`${d}I (inverted)`, `${d}I`)); });
+        sel.append(ct, dcs);
+      }
+    }
+    byId('sa818Conf').textContent = r.conf_path;
+    sa818Fill(r.config);
+    const notes = [];
+    if (!r.port_present) notes.push(['rf-bad', `No serial port at ${r.port}. Is the radio board plugged in?`]);
+    else if (!r.port_usable) notes.push(['rf-bad', `${r.port} is there, but pyCluster may not open it (needs the dialout group).`]);
+    if (r.conf_exists && !r.conf_writable) notes.push(['', `${r.conf_path} is read-only for pyCluster: the radio can be programmed, but settings will not be saved. Re-run the installer to fix.`]);
+    byId('sa818Warnings').replaceChildren(...notes.map(([cls, text]) => { const li = document.createElement('li'); if (cls) li.className = cls; li.textContent = text; return li; }));
+    sa818Log([]);
+  } catch (err) {
+    if (err && err.status === 401) return;
+    byId('sa818Warnings').innerHTML = `<li class="rf-bad">${esc(errText(err))}</li>`;
+  }
+}
+byId('sa818Reload').onclick = () => loadSa818();
+byId('sa818Query').onclick = async () => {
+  try {
+    const r = await j('/api/sa818/query', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const rows = r.ok
+      ? [['Radio', r.answers ? 'answers' : `no answer (${r.connect || 'silent'})`], ['Firmware', r.version || '-'],
+         ['Signal Now', r.rssi === null ? (r.rssi_raw || '-') : `RSSI ${r.rssi}`]]
+      : [['Radio', r.error]];
+    byId('sa818Radio').replaceChildren(...rows.flatMap(([k, v]) => { const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = v; return [dt, dd]; }));
+  } catch (err) { say(errText(err), false); }
+};
+byId('sa818Form').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const body = {};
+  Object.entries(SA818_FIELDS).forEach(([k, id]) => { body[k] = byId(id).value.trim(); });
+  if (!confirm(`Program the radio: receive ${body.RX} MHz, transmit ${body.TX} MHz, tones ${body.TX_TONE}/${body.RX_TONE}? A wrong frequency takes the RF interface off its channel.`)) return;
+  try {
+    const r = await j('/api/sa818/program', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    sa818Log(r.log);
+    if (r.config) sa818Fill(r.config);
+    say(r.ok ? (r.saved ? 'The radio took the settings and they are saved.' : r.error) : r.error, !!r.ok);
+  } catch (err) { say(errText(err), false); }
+};
 byId('rfRefresh').onclick = () => loadRfStatus();
 byId('rfApply').onclick = async () => {
   try {
@@ -6651,6 +6932,32 @@ if (restoreWebSession()) {
                 await self._write_response(writer, 200, self._json(status))
                 return
 
+            if path.startswith("/api/sa818"):
+                if not self._is_authorized(headers):
+                    await self._write_response(writer, 401, self._json({"error": "unauthorized"}))
+                    return
+                from . import sa818
+                if path == "/api/sa818" and method == "GET":
+                    await self._write_response(writer, 200, self._json(await asyncio.to_thread(sa818.report)))
+                    return
+                if path == "/api/sa818/query" and method == "POST":
+                    await self._write_response(writer, 200, self._json(await asyncio.to_thread(sa818.console_query)))
+                    return
+                if path == "/api/sa818/program" and method == "POST":
+                    payload = self._parse_json_body(body)
+                    if not isinstance(payload, dict):
+                        await self._write_response(writer, 400, self._json({"error": "bad request"}))
+                        return
+                    result = await asyncio.to_thread(sa818.console_program, payload)
+                    if result.get("ok"):
+                        c = result["config"]
+                        self._audit("config", f"{self._authorized_call(headers)} programmed the SA818: rx {c['RX']} tx {c['TX']} "
+                                              f"tones {c['TX_TONE']}/{c['RX_TONE']} squelch {c['SQUELCH']} {c['BW']}")
+                    await self._write_response(writer, 200, self._json(result))
+                    return
+                await self._write_response(writer, 405, self._json({"error": "method not allowed"}))
+                return
+
             if path == "/api/rf/status":
                 if not self._is_authorized(headers):
                     await self._write_response(writer, 401, self._json({"error": "unauthorized"}))
@@ -6659,6 +6966,47 @@ if (restoreWebSession()) {
                     await self._write_response(writer, 405, self._json({"error": "method not allowed"}))
                     return
                 await self._write_response(writer, 200, self._json(await self._rf_status_json()))
+                return
+
+            if path == "/api/rf/config":
+                if not self._is_authorized(headers):
+                    await self._write_response(writer, 401, self._json({"error": "unauthorized"}))
+                    return
+                if method != "POST":
+                    await self._write_response(writer, 405, self._json({"error": "method not allowed"}))
+                    return
+                payload = self._parse_json_body(body)
+                candidate = replace(self.config.rf)
+                try:
+                    apply_rf_settings(candidate, payload)
+                except ValueError as exc:
+                    await self._write_response(writer, 400, self._json({"error": str(exc)}))
+                    return
+                previous = self.config.rf
+                self.config.rf = candidate
+                if self.config_path:
+                    try:
+                        save_config(self.config_path, self.config)
+                    except Exception as exc:
+                        self.config.rf = previous
+                        await self._write_response(writer, 500, self._json({"error": f"config save failed: {exc}"}))
+                        return
+                restarted = False
+                # Spot pacing applies to sessions already up; anything else restarts the RF interface.
+                link_changed = replace(candidate, spot_pacing=previous.spot_pacing, spot_yield=previous.spot_yield,
+                                       spot_batch_size=previous.spot_batch_size,
+                                       spot_max_wait=previous.spot_max_wait, spot_min_gap=previous.spot_min_gap,
+                                       spot_max_age=previous.spot_max_age,
+                                       spot_yield_seconds=previous.spot_yield_seconds) != previous
+                if self.rf_reconfigure_fn and candidate != previous:
+                    try:
+                        await self.rf_reconfigure_fn(restart=link_changed)
+                        restarted = link_changed
+                    except Exception as exc:
+                        await self._write_response(writer, 500, self._json({"error": f"RF restart failed: {exc}"}))
+                        return
+                self._audit("config", f"{self._authorized_call(headers)} updated RF settings (enabled={candidate.enabled})")
+                await self._write_response(writer, 200, self._json({"ok": True, "restarted": restarted, **(await self._rf_status_json())}))
                 return
 
             if path == "/api/rf/apply":
@@ -6670,7 +7018,7 @@ if (restoreWebSession()) {
                     return
                 rf = self.config.rf
                 if not rf.enabled:
-                    await self._write_response(writer, 200, self._json({"ok": False, "error": "RF links are off ([rf] enabled = false)."}))
+                    await self._write_response(writer, 200, self._json({"ok": False, "error": "The RF interface is off."}))
                     return
                 result = await apply_kiss_params(rf.kiss_host, int(rf.kiss_port), rf, int(rf.kiss_channel))
                 if result.get("ok"):

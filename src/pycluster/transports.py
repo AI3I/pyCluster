@@ -144,13 +144,6 @@ def parse_transport_dsn(dsn: str) -> TransportSpec:
         path = u.path[1:].upper() if u.path.startswith("/") and len(u.path) > 1 else None
         return TransportSpec(scheme="ax25_socket", host=host, path=path, params=q)
 
-    if scheme == "rf":
-        # rf://PEER-SSID?via=DIGI1,DIGI2 : AX.25 connected mode through the node's KISS TNC.
-        dest = (u.netloc or u.path.lstrip("/")).strip().upper()
-        if not dest:
-            raise ValueError("rf dsn needs the peer's callsign, e.g. rf://N0CALL-2?via=WIDE1-1")
-        return TransportSpec(scheme="rf", host=dest, params=q)
-
     raise ValueError(f"unsupported transport scheme: {scheme}")
 
 async def _wait_closed_with_timeout(waiter, timeout: float = 1.0) -> None:
@@ -707,10 +700,6 @@ def supported_transport_matrix() -> dict[str, dict[str, object]]:
             "implemented": True,
             "notes": "KISS over serial/USB TNC (connect mode). Requires pyserial.",
         },
-        "rf": {
-            "implemented": True,
-            "notes": "AX.25 connected mode through a KISS TCP TNC such as Dire Wolf ([rf] section)",
-        },
         "ax25_socket": {
             "implemented": True,
             "available_on_this_host": ax25_available,
@@ -724,8 +713,6 @@ async def listen_from_dsn(dsn: str, on_accept: OnAccept) -> LinkListener:
     if spec.scheme == "tcp":
         assert spec.host is not None and spec.port is not None
         return await _tcp_listen(spec.host, spec.port, on_accept)
-    if spec.scheme == "rf":
-        raise NotImplementedError("rf links listen through the [rf] section, not a listener dsn")
     if spec.scheme == "kiss_serial":
         raise NotImplementedError("kiss_serial listener not implemented (serial endpoint is connect-only)")
     if spec.scheme == "ax25_socket":
@@ -758,14 +745,5 @@ async def connect_from_dsn(name: str, dsn: str) -> LinkConnection:
 
     if spec.scheme == "ax25_socket":
         return await _ax25_connect(name, spec)
-
-    if spec.scheme == "rf":
-        from .rf import active_station
-
-        station = active_station()
-        if station is None:
-            raise RuntimeError("rf links need [rf] enabled = true in the node configuration")
-        via = [v for v in (spec.params or {}).get("via", "").split(",") if v.strip()]
-        return await station.connect(name, spec.host or "", via)
 
     raise ValueError(f"unsupported transport: {spec.scheme}")

@@ -20,6 +20,9 @@ historical compatibility research.
 - [System Operator Web](sysop-web.md): SysOp console controls and status
 - [Public Web UI](public-web.md): user-facing pages and account behavior
 - [Node Linking](node-linking.md): peer setup, families, health, and `PY` exchange
+- [RF Interface](rf-interface.md): cluster users on packet radio through Dire Wolf, and spot pacing
+- [Web Access, Ports, and nginx](web-and-nginx.md): the two web listeners, /sysop/, setup-nginx.sh and TLS (shared with pyPBBS and pyAPRS)
+- [SA818 Radio Modules](sa818.md): programming the SA818 on Kits4Hams SHARI micro nodes from the console or the shell
 - [Migration](migration.md): supported DXSpider data migration
 
 ## Design And Direction

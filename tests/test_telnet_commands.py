@@ -8908,3 +8908,125 @@ def test_show_muf_path_report_uses_west_longitudes_and_varies_by_hour(tmp_path) 
 )
 def test_redact_command_line_hides_credentials(line: str, expected: str) -> None:
     assert telnet_server_mod._redact_command_line(line) == expected
+
+
+class _RfWriter:
+    """Stands in for rf.RfSessionWriter: records output, no Telnet client behind it."""
+
+    def __init__(self, path: str = "K3XYZ-7 via WIDE1-1") -> None:
+        self.buffer = bytearray()
+        self.closed = False
+        self._path = path
+
+    def write(self, b: bytes) -> None:
+        self.buffer.extend(b)
+
+    async def drain(self) -> None:
+        return
+
+    def get_extra_info(self, name, default=None):
+        return {"path_hint": self._path, "peername": ("rf", "K3XYZ-7")}.get(name, default)
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    @property
+    def text(self) -> str:
+        return self.buffer.decode("utf-8", errors="replace")
+
+
+def _rf_reader(*lines: str) -> asyncio.StreamReader:
+    reader = asyncio.StreamReader()
+    for line in lines:
+        reader.feed_data(line.encode() + b"\r")
+    return reader
+
+
+def test_rf_user_logs_in_by_ax25_call_without_password_and_never_as_sysop(tmp_path) -> None:
+    async def run() -> None:
+        db = str(tmp_path / "rf.db")
+        cfg = _mk_config(db)
+        store = SpotStore(db)
+        srv = TelnetClusterServer(cfg, store, datetime.now(timezone.utc))
+        now = int(datetime.now(timezone.utc).timestamp())
+        await store.set_user_pref("K3XYZ-7", "password", "secret", now)   # would prompt on Telnet
+        await store.set_user_pref("K3XYZ-7", "privilege", "sysop", now)
+        levels: list[int] = []
+        try:
+            reader = asyncio.StreamReader()
+            writer = _RfWriter()
+            task = asyncio.create_task(srv.handle_rf_client("K3XYZ-7", reader, writer))
+            await asyncio.sleep(0.2)
+            levels.append(await srv._privilege_level_for("K3XYZ-7"))
+            reader.feed_data(b"bye\r")
+            await asyncio.wait_for(task, 5)
+            levels.append(await srv._privilege_level_for("K3XYZ-7"))
+            assert "password" not in writer.text.lower() and "login:" not in writer.text
+            assert "K3XYZ-7" in writer.text            # welcomed by the AX.25 callsign
+            assert levels == [0, 2]                    # capped while on RF, restored after
+            assert writer.closed
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_rf_refuses_cluster_nodes_and_unregistered_calls_when_registration_is_required(tmp_path) -> None:
+    async def run() -> None:
+        db = str(tmp_path / "rf2.db")
+        cfg = _mk_config(db)
+        store = SpotStore(db)
+        srv = TelnetClusterServer(cfg, store, datetime.now(timezone.utc))
+        now = int(datetime.now(timezone.utc).timestamp())
+        try:
+            await store.set_user_pref("W3NOD", "node_family", "dxspider", now)
+            writer = _RfWriter()
+            await asyncio.wait_for(srv.handle_rf_client("W3NOD", _rf_reader(), writer), 5)
+            assert "not supported over RF" in writer.text and writer.closed
+
+            cfg.node.registration_required = True
+            writer = _RfWriter()
+            await asyncio.wait_for(srv.handle_rf_client("N3NEW", _rf_reader(), writer), 5)
+            assert "not registered" in writer.text and "Register by Telnet" in writer.text
+            assert writer.closed
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_live_spots_to_rf_sessions_are_queued_for_pacing_and_rbn_is_skipped(tmp_path) -> None:
+    async def run() -> None:
+        db = str(tmp_path / "rf3.db")
+        cfg = _mk_config(db)
+        store = SpotStore(db)
+        srv = TelnetClusterServer(cfg, store, datetime.now(timezone.utc))
+
+        class _Paced(_RfWriter):
+            def __init__(self):
+                super().__init__()
+                self.queued: list[str] = []
+
+            def queue_spot(self, text: str) -> None:
+                self.queued.append(text)
+
+        w = _Paced()
+        srv._sessions[1] = Session(call="K3XYZ-7", writer=w, connected_at=datetime.now(timezone.utc), rf=True)
+        try:
+            now = int(datetime.now(timezone.utc).timestamp())
+            n = await srv.publish_spot(Spot(freq_khz=14025.0, dx_call="DL1ABC", epoch=now, info="cq",
+                                            spotter="K1ABC", source_node="AI3I", raw=""))
+            assert n == 1 and len(w.queued) == 1 and "DL1ABC" in w.queued[0] and w.buffer == bytearray()
+            await srv.publish_spot(Spot(freq_khz=14025.0, dx_call="DL1ABC", epoch=now,
+                                        info="CW 22 dB 25 WPM CQ", spotter="W3OA-#", source_node="AI3I", raw=""))
+            assert len(w.queued) == 1           # RBN skimmer spots are not pushed to RF users
+        finally:
+            await store.close()
+
+    asyncio.run(run())

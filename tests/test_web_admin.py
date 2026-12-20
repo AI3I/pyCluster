@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tomllib
 
+import pytest
+
 from pycluster import __version__
 import pycluster.web_admin as web_admin_mod
 from pycluster.ctydat import load_cty
@@ -5096,4 +5098,56 @@ def test_api_spots_accepts_wpxloc_recognized_call_when_cty_is_missing(tmp_path) 
             web_admin_mod.wpx_loaded = orig_wpx_loaded
             await store.close()
 
+    asyncio.run(run())
+
+
+@pytest.mark.socket_listener
+def test_rf_console_status_and_settings_save(tmp_path) -> None:
+    async def run():
+        cfg = _mk_config(str(tmp_path / 'rf.db'), admin_token='adm')
+        store = SpotStore(cfg.store.sqlite_path)
+        restarts = []
+
+        async def reconfigure(restart=True):
+            restarts.append((cfg.rf.enabled, restart))
+
+        conf = tmp_path / 'pycluster.toml'
+        conf.write_text((Path(__file__).resolve().parents[1] / 'config' / 'pycluster.toml').read_text())
+        server = WebAdminServer(cfg, store, datetime.now(timezone.utc), lambda: 0,
+                                rf_reconfigure_fn=reconfigure, config_path=str(conf))
+        headers = {'X-Admin-Token': 'adm', 'Content-Type': 'application/json'}
+        try:
+            code, _, _ = await _http_request(server, 'GET', '/api/rf/status')
+            assert code == 401
+            code, _, body = await _http_request(server, 'GET', '/api/rf/status', headers=headers)
+            data = json.loads(body)
+            assert code == 200 and data['enabled'] is False and data['config']['kiss_port'] == 8001
+            assert data['direwolf']['reachable'] is False
+
+            bad = json.dumps({'node_call': 'AI3I-16'}).encode()
+            code, _, body = await _http_request(server, 'POST', '/api/rf/config', headers=headers, body=bad)
+            assert code == 400 and 'node_call' in json.loads(body)['error']
+            assert restarts == [] and cfg.rf.node_call == ''
+
+            good = json.dumps({'enabled': True, 'node_call': 'ai3i-2', 'kiss_port': 1,
+                               'txdelay_ms': 300, 'direwolf_conf': '/nonexistent'}).encode()
+            code, _, body = await _http_request(server, 'POST', '/api/rf/config', headers=headers, body=good)
+            data = json.loads(body)
+            assert code == 200 and data['restarted'] is True and restarts == [(True, True)]
+            assert data['config']['node_call'] == 'AI3I-2' and data['call'] == 'AI3I-2'
+            saved = tomllib.loads((tmp_path / 'pycluster.local.toml').read_text())
+            assert saved['rf']['enabled'] is True and saved['rf']['txdelay_ms'] == 300
+
+            # Saving unchanged settings does not restart the RF link.
+            code, _, body = await _http_request(server, 'POST', '/api/rf/config', headers=headers, body=good)
+            assert code == 200 and json.loads(body)['restarted'] is False and restarts == [(True, True)]
+
+            # Spot batching changes apply in place: no restart, live links stay up.
+            batch = json.dumps({'spot_batch_size': 5, 'spot_max_wait': 60, 'spot_pacing': False}).encode()
+            code, _, body = await _http_request(server, 'POST', '/api/rf/config', headers=headers, body=batch)
+            data = json.loads(body)
+            assert code == 200 and data['restarted'] is False and restarts[-1] == (True, False)
+            assert data['config']['spot_batch_size'] == 5 and data['config']['spot_pacing'] is False
+        finally:
+            await store.close()
     asyncio.run(run())
